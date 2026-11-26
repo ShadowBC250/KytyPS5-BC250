@@ -23,6 +23,7 @@ namespace Libs::Graphics::NativeGpu {
 bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	if (patched_size) *patched_size = 0;
 #if KYTY_GEM_BACKING_SUPPORTED
+	static const bool log_success = [] { const char* v = std::getenv("KYTY_LOG_NATIVE_SHADER_PATCH"); return v && v[0] == '1'; }();
 	const char* primary = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
 	const char* control = std::getenv("KYTY_NATIVE_GPU_INTEGER_PATCH");
 	if (!primary || primary[0] != '1' || (!control || control[0] != '1')) return true;
@@ -168,7 +169,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
                 patched.code[dw]&=~1u;
                 ++patched.patched_sites;
             }
-            if(!sample_sites.empty())
+            if(log_success && !sample_sites.empty())
                 std::fprintf(stderr,"NATIVE_SAMPLE_EXPERIMENT code=%p candidates=%zu\n",
                   const_cast<const void*>(shader->code),sample_sites.size());
         }
@@ -220,8 +221,8 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 		}
 		auto it=cache.emplace(key,Allocation{address,static_cast<uint32_t>(payload),patched.patched_sites,patched.scratch_vgprs});
         retained += bytes;
-        if(cache.size()%1000==0) std::fprintf(stderr,"NATIVE_SHADER_CACHE entries=%zu retained_MiB=%.2f\n",cache.size(),double(retained)/1048576.0);
-		std::fprintf(stderr,
+        if(log_success && cache.size()%1000==0) std::fprintf(stderr,"NATIVE_SHADER_CACHE entries=%zu retained_MiB=%.2f\n",cache.size(),double(retained)/1048576.0);
+		if (log_success) std::fprintf(stderr,
 		             "native shader: lowered %u instruction site(s), wave%u, VGPRs %u -> "
 		             "%u, %p -> %p\n",
 		             patched.patched_sites, wave, plan->original_count,
