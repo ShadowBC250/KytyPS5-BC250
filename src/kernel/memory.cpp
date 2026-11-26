@@ -1,7 +1,5 @@
 #include "kernel/memory.h"
 
-#include "kernel/mappedCount.h"
-
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -693,6 +691,7 @@ public:
 	PhysicalMemory() {
 		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 		m_free.emplace(0, Size());
+		m_mapped_refs.emplace(0, 0);
 	}
 
 	KYTY_CLASS_NO_COPY(PhysicalMemory);
@@ -725,6 +724,8 @@ public:
 private:
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
+	std::map<uint64_t, uint32_t>::iterator SplitMappedRefs(uint64_t phys_addr);
+	void                                  AddMappedRefs(uint64_t phys_addr, uint64_t size, int delta);
 
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
@@ -732,9 +733,10 @@ private:
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
-	// Views per direct-memory offset, kept with m_mappings (Map, Unmap): ReclaimAutomatic asks it what is still
-	// mapped instead of walking every mapping.
-	MappedCount m_mapped_count;
+	// How many of m_mappings cover each physical byte: the count of [key, next key). An unmap gives the automatic
+	// pool back what no other mapping covers without walking every mapping (the title's mapper maps and unmaps
+	// hundreds of ranges a second among tens of thousands).
+	std::map<uint64_t, uint32_t> m_mapped_refs;
 };
 
 class FlexibleMemory {
@@ -1411,6 +1413,7 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 	if (owner != m_physical.begin()) {
 		--owner;
 	}
+	bool automatic = false;
 	for (; owner != m_physical.end() && owner->first < end; ++owner) {
 		const auto& block = owner->second;
 		if (block.kind != AllocationKind::Automatic || block.start_addr + block.size <= start) {
@@ -1418,17 +1421,53 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 		}
 		const auto first = std::max(start, block.start_addr);
 		const auto last  = std::min(end, block.start_addr + block.size);
-		// Free what no view maps any more; what another view still maps stays out of the free list.
-		MappedCountForEach(m_mapped_count, first, last - first, [this](uint64_t piece, uint64_t piece_size, uint32_t views) {
-			if (views == 0) {
-				AddFreeRange(m_automatic_free, piece, piece_size);
-			} else {
-				RemoveFreeRange(m_automatic_free, piece, piece_size);
+		AddFreeRange(m_automatic_free, first, last - first);
+		automatic = true;
+	}
+	if (automatic) {
+		// What a mapping still covers stays out of the pool.
+		auto segment = m_mapped_refs.upper_bound(start);
+		--segment; // the first key is 0
+		for (; segment != m_mapped_refs.end() && segment->first < end; ++segment) {
+			const auto next  = std::next(segment);
+			const auto first = std::max(start, segment->first);
+			const auto last  = std::min(end, next != m_mapped_refs.end() ? next->first : end);
+			if (segment->second != 0 && first < last) {
+				RemoveFreeRange(m_automatic_free, first, last - first);
 			}
-		});
+		}
 	}
 }
 
+// The segment of m_mapped_refs that begins at `phys_addr`, splitting the one containing it.
+std::map<uint64_t, uint32_t>::iterator PhysicalMemory::SplitMappedRefs(uint64_t phys_addr) {
+	auto next = m_mapped_refs.upper_bound(phys_addr);
+	auto prev = std::prev(next); // the first key is 0
+	if (prev->first == phys_addr) {
+		return prev;
+	}
+	return m_mapped_refs.emplace_hint(next, phys_addr, prev->second);
+}
+
+void PhysicalMemory::AddMappedRefs(uint64_t phys_addr, uint64_t size, int delta) {
+	if (size == 0) {
+		return;
+	}
+	const auto end   = phys_addr + size;
+	auto       first = SplitMappedRefs(phys_addr);
+	const auto last  = SplitMappedRefs(end);
+	for (auto it = first; it != last; ++it) {
+		EXIT_IF(delta < 0 && it->second < static_cast<uint32_t>(-delta));
+		it->second = static_cast<uint32_t>(static_cast<int64_t>(it->second) + delta);
+	}
+	// Neighbours with the same count merge, so the map stays as small as the distinct coverage.
+	if (last != m_mapped_refs.end() && std::prev(last)->second == last->second) {
+		m_mapped_refs.erase(last);
+	}
+	if (first != m_mapped_refs.begin() && std::prev(first)->second == first->second) {
+		m_mapped_refs.erase(first);
+	}
+}
 
 bool PhysicalMemory::Release(uint64_t start, size_t len) {
 	auto next = m_physical.upper_bound(start);
@@ -1472,7 +1511,7 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 	}
 
 	m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
-	MappedCountAdjust(m_mapped_count, phys_addr, len, 1);
+	AddMappedRefs(phys_addr, len, 1);
 	RemoveFreeRange(m_automatic_free, phys_addr, len);
 	return true;
 }
@@ -1569,7 +1608,7 @@ bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size) {
 	while (first != last) {
 		const auto removed = first->second;
 		first              = m_mappings.erase(first);
-		MappedCountAdjust(m_mapped_count, removed.start_addr, removed.size, -1);
+		AddMappedRefs(removed.start_addr, removed.size, -1);
 		ReclaimAutomatic(removed.start_addr, removed.size);
 	}
 	return true;
