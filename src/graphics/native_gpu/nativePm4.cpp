@@ -6,12 +6,16 @@
 #include <functional>
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -1984,6 +1988,44 @@ void LogBranch(std::FILE* f, std::span<const uint32_t> in, size_t dw, uint32_t l
 	std::fflush(f);
 }
 
+// A REWIND holds the CP until the title sets its valid bit, which it does once it has written what comes after
+// (the next chunk and the chain to it): the inlining waits the same way, up to KYTY_NATIVE_GPU_REWIND_WAIT_MS
+// (10000 by default).
+static bool WaitRewindValid(const uint32_t* control) {
+	auto valid = [control] { return (__atomic_load_n(control, __ATOMIC_ACQUIRE) & 0x80000000u) != 0; };
+	if (valid()) {
+		return true;
+	}
+	static const int64_t limit_us = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_WAIT_MS");
+		return (v != nullptr && v[0] != '\0' ? std::strtoll(v, nullptr, 10) : 10000) * 1000;
+	}();
+	static std::atomic<uint32_t> logged {0};
+	const auto                   start = std::chrono::steady_clock::now();
+	int64_t                      waited_us = 0;
+	while (!valid()) {
+		waited_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+		if (waited_us >= limit_us) {
+			std::fprintf(stderr, "native flatten: REWIND at %p still not valid after %lld ms; the 16 dwords before it:",
+			             static_cast<const void*>(control - 1), static_cast<long long>(waited_us / 1000));
+			const auto page = reinterpret_cast<uint64_t>(control - 1) & ~uint64_t {0xfff};
+			for (int i = -17; i < -1; i++) {
+				if (reinterpret_cast<uint64_t>(control + i) >= page) {
+					std::fprintf(stderr, " 0x%08x", control[i]);
+				}
+			}
+			std::fprintf(stderr, "\n");
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(50));
+	}
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+		std::fprintf(stderr, "native flatten: REWIND at %p became valid after %.3f ms\n", static_cast<const void*>(control - 1),
+		             static_cast<double>(waited_us) / 1000.0);
+	}
+	return true;
+}
+
 // 1: inlined something, 0: nothing to inline, -1: cannot.
 int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int depth, std::string* why,
                 std::vector<SourcePiece>* pieces, std::vector<uint32_t>* marks) {
@@ -2062,7 +2104,7 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			conds.push_back({out->size() + (dw - run) + 4u, dw + len + (in[dw + 4] & 0x3fffu)});
 		}
 		if ((header >> 30u) == 3u && op == kRewind && len == 2) {
-			if ((in[dw + 1] & 0x80000000u) == 0) {
+			if (!WaitRewindValid(&in[dw + 1])) {
 				return stop("REWIND not valid yet", dw);
 			}
 			if (!flush(dw)) {
@@ -2170,6 +2212,220 @@ void SetFlattenBranchLog(std::FILE* f) {
 	g_branch_log.store(f, std::memory_order_relaxed);
 }
 
+// The top level of `in` and of the buffers it chains to, `hops` deep at most.
+static bool StopsAtRewind(std::span<const uint32_t> in, RewindStop* out, int hops) {
+	constexpr uint32_t kRewind = 0x59, kIndirect = 0x3f;
+	size_t             cond_end = 0; // the end of the last COND_EXEC's range
+	for (size_t dw = 0; dw < in.size();) {
+		const uint32_t header = in[dw];
+		const uint32_t len    = (header >> 30u) == 3u ? PacketSizeDw(header) : 1u;
+		if (dw + len > in.size()) {
+			return false;
+		}
+		const uint32_t op = (header >> 8u) & 0xffu;
+		if ((header >> 30u) == 3u && op == IT_COND_EXEC && len == 5) {
+			cond_end = std::max(cond_end, dw + len + (in[dw + 4] & 0x3fffu));
+		}
+		if ((header >> 30u) == 3u && op == kRewind && len == 2 &&
+		    (__atomic_load_n(&in[dw + 1], __ATOMIC_ACQUIRE) & 0x80000000u) == 0) {
+			if (dw < cond_end) {
+				return false;
+			}
+			*out = {static_cast<uint32_t>(dw), nullptr, 0};
+			return true;
+		}
+		if ((header >> 30u) == 3u && op == kIndirect && len == 4) {
+			// A chain: the CP goes on in its target and never comes back. A call: it comes back after the target.
+			const bool     chain  = (in[dw + 3] & (1u << 20u)) != 0;
+			const auto*    target = reinterpret_cast<const uint32_t*>((static_cast<uint64_t>(in[dw + 2]) << 32u) | (in[dw + 1] & ~3u));
+			const uint32_t size   = in[dw + 3] & 0xfffffu;
+			RewindStop     inner;
+			const bool     stops  = target != nullptr && size != 0 && hops != 0 && StopsAtRewind({target, size}, &inner, hops - 1);
+			if (stops) {
+				if (dw < cond_end) {
+					return false;
+				}
+				*out = {static_cast<uint32_t>(dw), target, size, !chain};
+				return true;
+			}
+			if (chain) {
+				return false;
+			}
+		}
+		dw += len;
+	}
+	return false;
+}
+
+bool FindRewindStop(std::span<const uint32_t> in, RewindStop* out) {
+	return StopsAtRewind(in, out, 64);
+}
+
+namespace {
+
+std::atomic<StaleCheckReader> g_stale_reader {nullptr};
+
+// KYTY_NATIVE_GPU_STALE_CHECK=MS (diagnostics): the command dwords the translator took from guest memory (a buffer and
+// everything its chains and calls reach) are read again MS ms later. A dword that changed in between was still being
+// written by the title when it was translated: the CP, which reads a buffer as it runs it, would have run the new one.
+// Changes are logged with the packet they fall in; a summary line every 2 s.
+class StaleCheck {
+public:
+	static StaleCheck* Get() {
+		static StaleCheck* check = []() -> StaleCheck* {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_STALE_CHECK");
+			if (v == nullptr || v[0] == '\0' || v[0] == '0') {
+				return nullptr;
+			}
+			return new StaleCheck(std::strtod(v, nullptr));
+		}();
+		return check;
+	}
+
+	void Record(std::span<const uint32_t> content, std::span<const SourcePiece> pieces) {
+		const double due = Now() + m_delay_ms / 1000.0;
+		std::lock_guard<std::mutex> lock(m_mutex);
+		const uint64_t              buffer = m_buffers++;
+		for (const auto& p: pieces) {
+			if (p.len == 0 || p.dw + static_cast<uint64_t>(p.len) > content.size()) {
+				continue;
+			}
+			if (m_queue.size() >= 65536) {
+				m_dropped++;
+				continue;
+			}
+			m_queue.push_back({due, p.va, buffer, std::vector<uint32_t>(content.begin() + p.dw, content.begin() + p.dw + p.len)});
+		}
+	}
+
+private:
+	struct Snapshot {
+		double                due;
+		uint64_t              va;
+		uint64_t              buffer;
+		std::vector<uint32_t> dw;
+	};
+
+	explicit StaleCheck(double delay_ms): m_delay_ms(delay_ms) {
+		std::fprintf(stderr, "native stale check: translated command dwords read again %.1f ms later\n", delay_ms);
+		std::thread([this] { Run(); }).detach();
+	}
+
+	static double Now() {
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	void Run() {
+		double next_summary = Now() + 2.0;
+		for (;;) {
+			Snapshot s;
+			bool     have = false;
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				if (!m_queue.empty()) {
+					s = std::move(m_queue.front());
+					m_queue.pop_front();
+					have = true;
+				}
+			}
+			if (!have) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			} else {
+				if (const double wait = s.due - Now(); wait > 0) {
+					std::this_thread::sleep_for(std::chrono::duration<double>(wait));
+				}
+				Compare(s);
+			}
+			if (Now() >= next_summary) {
+				next_summary = Now() + 2.0;
+				std::lock_guard<std::mutex> lock(m_mutex);
+				std::string ops;
+				for (const auto& [op, n]: m_ops) {
+					char one[32];
+					std::snprintf(one, sizeof(one), " 0x%02x:%llu", op, static_cast<unsigned long long>(n));
+					ops += one;
+				}
+				std::fprintf(stderr,
+				             "native stale check: %llu buffers, %llu pieces checked, %llu changed (%llu dwords), %llu unreadable, %llu "
+				             "dropped; changed dwords by packet:%s\n",
+				             static_cast<unsigned long long>(m_buffers), static_cast<unsigned long long>(m_checked),
+				             static_cast<unsigned long long>(m_changed), static_cast<unsigned long long>(m_changed_dw),
+				             static_cast<unsigned long long>(m_unreadable), static_cast<unsigned long long>(m_dropped), ops.c_str());
+			}
+		}
+	}
+
+	void Compare(const Snapshot& s) {
+		std::vector<uint32_t> now(s.dw.size());
+		const auto            reader = g_stale_reader.load(std::memory_order_acquire);
+		const bool            read   = reader != nullptr && reader(s.va, now.data(), now.size() * 4) == now.size() * 4;
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_checked++;
+		if (!read) {
+			m_unreadable++;
+			return;
+		}
+		uint32_t first = UINT32_MAX, n = 0;
+		for (uint32_t i = 0; i < now.size(); i++) {
+			if (now[i] != s.dw[i]) {
+				first = std::min(first, i);
+				n++;
+			}
+		}
+		if (n == 0) {
+			return;
+		}
+		m_changed++;
+		m_changed_dw += n;
+		// The packets the changed dwords fall in (the piece starts at a packet).
+		uint32_t first_op = 0, first_at = 0;
+		for (uint32_t j = 0, i = 0; j < s.dw.size();) {
+			const uint32_t h    = s.dw[j];
+			const uint32_t size = (h >> 30u) == 3u ? PacketSizeDw(h) : 1u;
+			const uint32_t op   = (h >> 30u) == 3u ? (h >> 8u) & 0xffu : 0x100u;
+			for (; i < now.size() && i < j + size; i++) {
+				if (now[i] != s.dw[i]) {
+					m_ops[op]++;
+					if (i == first) {
+						first_op = op;
+						first_at = i - j;
+					}
+				}
+			}
+			j += size;
+		}
+		if (m_logged++ < 200) {
+			std::fprintf(stderr,
+			             "native stale check: buffer %llu piece 0x%llx (%zu dw): %u dwords changed, first at dw %u (0x%08x -> 0x%08x), "
+			             "dw %u of a packet 0x%02x\n",
+			             static_cast<unsigned long long>(s.buffer), static_cast<unsigned long long>(s.va), s.dw.size(), n, first, s.dw[first],
+			             now[first], first_at, first_op);
+		}
+	}
+
+	double                       m_delay_ms;
+	std::mutex                   m_mutex;
+	std::deque<Snapshot>         m_queue;
+	std::map<uint32_t, uint64_t> m_ops;
+	uint64_t                     m_buffers    = 0;
+	uint64_t                     m_checked    = 0;
+	uint64_t                     m_changed    = 0;
+	uint64_t                     m_changed_dw = 0;
+	uint64_t                     m_unreadable = 0;
+	uint64_t                     m_dropped    = 0;
+	uint32_t                     m_logged     = 0;
+};
+
+} // namespace
+
+void SetStaleCheckReader(StaleCheckReader reader) {
+	g_stale_reader.store(reader, std::memory_order_release);
+}
+
+bool StaleCheckOn() {
+	return StaleCheck::Get() != nullptr;
+}
+
 bool FlattenIndirectBuffers(std::span<const uint32_t> in, std::vector<uint32_t>* out, std::string* why,
                             std::vector<SourcePiece>* pieces, std::vector<uint32_t>* marks) {
 	out->clear();
@@ -2179,12 +2435,34 @@ bool FlattenIndirectBuffers(std::span<const uint32_t> in, std::vector<uint32_t>*
 	if (marks != nullptr) {
 		marks->clear();
 	}
+	StaleCheck*              stale = StaleCheck::Get();
+	std::vector<SourcePiece> own_pieces;
+	const bool               trap = CmdTrapOn();
+	if ((stale != nullptr || trap) && pieces == nullptr) {
+		pieces = &own_pieces;
+	}
 	if (FlattenInto(in, out, 0, why, pieces, marks) <= 0) {
 		out->clear();
 		if (pieces != nullptr) {
 			pieces->clear();
 		}
+		if (trap) {
+			CmdTrapNote(reinterpret_cast<uint64_t>(in.data()), in.size() * 4ull);
+		}
+		if (stale != nullptr && (why == nullptr || why->empty())) {
+			// Nothing to inline: the buffer is translated as it sits in guest memory.
+			const SourcePiece whole {0, static_cast<uint32_t>(in.size()), reinterpret_cast<uint64_t>(in.data())};
+			stale->Record(in, std::span<const SourcePiece>(&whole, 1));
+		}
 		return false;
+	}
+	if (trap) {
+		for (const auto& p: *pieces) {
+			CmdTrapNote(p.va, p.len * 4ull);
+		}
+	}
+	if (stale != nullptr) {
+		stale->Record(*out, *pieces);
 	}
 	return true;
 }
@@ -3847,6 +4125,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		if (dispatch) {
 			d.ps      = (static_cast<uint64_t>(reg(sh, 0x20C)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20D)) << 40u);
 			d.ud_hash = fnv(0x240);
+			for (uint32_t i = 0; i < 16; i++) {
+				d.ud[i] = reg(sh, 0x240 + i);
+			}
 		} else {
 			d.instances = log_instances;
 			d.ps        = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009)) << 40u);
@@ -3855,6 +4136,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			d.zbase     = (static_cast<uint64_t>(reg(cx, kDbZReadBase)) << 8u) | (static_cast<uint64_t>(reg(cx, kDbZReadBaseHi) & 0xffu) << 40u);
 			d.ud_hash   = fnv(0x00C);
 			d.gs_hash   = fnv(0x08C);
+			for (uint32_t i = 0; i < 16; i++) {
+				d.ud[i] = reg(sh, 0x00C + i);
+			}
 		}
 		r.draw_log.push_back(d);
 	};
@@ -4998,9 +5282,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		}
 		// SetDisplayCopies: a flip of a registered video-out buffer comes next (libSceAgc's RELEASE_MEM into the buffer's
 		// label with a kernel interrupt context, bit 27). Its plain copy is filled first, in packets of their own.
-		if (!display_copies.empty() && (dcb[dw] >> 30u) == 3u && ((dcb[dw] >> 8u) & 0xffu) == IT_RELEASE_MEM && ((dcb[dw] >> 16u) & 0x3fffu) >= 6u && dw + 8u <= dcb.size() &&
+		if ((dcb[dw] >> 30u) == 3u && ((dcb[dw] >> 8u) & 0xffu) == IT_RELEASE_MEM && ((dcb[dw] >> 16u) & 0x3fffu) >= 6u && dw + 8u <= dcb.size() &&
 		    (dcb[dw + 7u] & (1u << 27u)) != 0) {
-			emit_display_copy(static_cast<uint64_t>(dcb[dw + 3u]) | (static_cast<uint64_t>(dcb[dw + 4u]) << 32u), dcb[dw + 7u] & 0x0fffffffu);
+			if (!display_copies.empty()) {
+				emit_display_copy(static_cast<uint64_t>(dcb[dw + 3u]) | (static_cast<uint64_t>(dcb[dw + 4u]) << 32u), dcb[dw + 7u] & 0x0fffffffu);
+			}
+			if (m_draw_log) {
+				r.flip_marks.emplace_back(dcb[dw + 7u] & 0x0fffffffu, static_cast<uint32_t>(r.draw_log.size()));
+			}
 		}
 		const size_t   body_before = body.size();
 		const size_t   segs_before = segs.size();

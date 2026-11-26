@@ -16,9 +16,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -550,6 +553,10 @@ constexpr uint64_t APR_MAP_END_RECORD_SIZE       = 0x04;
 constexpr uint64_t AMM_MAP_RECORD_SIZE           = 0x20;
 constexpr uint64_t AMM_MAP_DIRECT_RECORD_SIZE    = 0x30;
 constexpr uint64_t AMM_UNMAP_RECORD_SIZE         = 0x20;
+constexpr uint64_t AMM_MAP_PRT_RECORD_SIZE       = 0x0c;
+constexpr uint64_t AMM_ALLOCATE_PRT_RECORD_SIZE  = 0x10;
+constexpr uint64_t AMM_UNMAP_TO_PRT_RECORD_SIZE  = 0x0c;
+constexpr int      AMM_PRT_PROT_MASK             = 0x3f3;
 constexpr uint64_t AMM_PAGE_SIZE                 = 0x4000;
 constexpr int      AMM_MAP_FIXED                 = 0x10;
 constexpr int      AMM_USAGE_DIRECT              = 0;
@@ -574,6 +581,9 @@ enum class AmmCommandKind : uint32_t {
 	MapAuto,
 	MapDirect,
 	Unmap,
+	MapPrt,      // addresses without pages
+	AllocatePrt, // pages for a PRT range
+	UnmapToPrt,  // pages released, the addresses stay PRT
 };
 
 struct CommandBufferState {
@@ -816,6 +826,16 @@ static uint64_t AprReadFileRecordSize(uint64_t file_offset) {
 
 static uint64_t WriteAddressRecordSize(uint64_t value) {
 	return value <= 3 ? 8 : value < (uint64_t {1} << 34) ? 12 : 16;
+}
+
+// A counter write on completion: one dword, the value's low 12 bits in it; a second dword for the rest.
+static uint64_t WriteCounterOnCompletionRecordSize(uint32_t value) {
+	return value < 0x1000u ? 4 : 8;
+}
+
+// Application counters are the first 128.
+static bool IsApplicationCounter(uint8_t index) {
+	return index < 0x80u;
 }
 
 static uint64_t AprReadGatherRecordSize(uint64_t file_offset) {
@@ -1082,9 +1102,18 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
-	if (command.kind == AmmCommandKind::MapAuto) {
-		return LibKernel::Memory::MapAutomaticMemory(command.va, command.size, command.type,
-		                                             NormalizeAmmProtection(command.prot));
+	switch (command.kind) {
+		case AmmCommandKind::MapAuto:
+			return LibKernel::Memory::MapAutomaticMemory(command.va, command.size, command.type,
+			                                             NormalizeAmmProtection(command.prot));
+		case AmmCommandKind::Unmap: return LibKernel::Memory::UnmapAmmMemory(command.va, command.size);
+		case AmmCommandKind::MapPrt:
+		case AmmCommandKind::UnmapToPrt:
+			return LibKernel::Memory::ReserveAmmMemory(command.va, command.size);
+		case AmmCommandKind::AllocatePrt:
+			return LibKernel::Memory::CommitAmmMemory(command.va, command.size, command.type,
+			                                          NormalizeAmmProtection(command.prot));
+		case AmmCommandKind::MapDirect: break;
 	}
 
 	void* addr = reinterpret_cast<void*>(command.va);
@@ -1162,12 +1191,7 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 		g_counters[command->index].store(command->value, std::memory_order_release);
 	} else if (const auto* payload = std::get_if<CommandBufferState::AmmMapCommand>(&entry.data)) {
 		const auto& command = *payload;
-		int         result  = OK;
-		if (command.kind == AmmCommandKind::Unmap) {
-			result = LibKernel::Memory::UnmapAmmMemory(command.va, command.size);
-		} else {
-			result = ExecuteAmmMapCommand(command);
-		}
+		const int   result  = ExecuteAmmMapCommand(command);
 
 		if (result != OK) {
 			LOGF("\tAMM submit command failed: kind=%u va=0x%016" PRIx64 " dmem=0x%016" PRIx64
@@ -1183,10 +1207,24 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 
 struct Submission {
 	std::vector<CommandBufferState::Command> commands;
-	size_t                                   cursor = 0;
-	void*                                    result = nullptr;
-	uint32_t                                 id     = 0;
+	size_t                                   cursor    = 0;
+	void*                                    result    = nullptr;
+	uint32_t                                 id        = 0;
+	double                                   submitted = 0;
 };
+
+// KYTY_LOG_AMM=1: every command as the engine runs it, with the CLOCK_MONOTONIC time.
+static bool LogAmm() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOG_AMM");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+static double NowSeconds() {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 	const uint64_t value = wait.is_counter
@@ -1204,6 +1242,102 @@ static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 		default: return (value ^ sign) < (wait.value ^ sign);
 	}
 }
+
+// Consecutive file reads of a command buffer are independent of each other: the reads run together, as the
+// I/O hardware keeps many in flight, and the next command that is not a read starts once they are all done.
+class ReadPool {
+public:
+	static constexpr uint32_t kThreads = 8;
+
+	static ReadPool& Instance() {
+		static ReadPool pool;
+		return pool;
+	}
+
+	// Calls fn(i) for each i in [0, n), on the pool's threads and the caller's, and returns when all are done.
+	template <typename F>
+	void Run(size_t n, F&& fn) {
+		std::scoped_lock run_lock(m_run_mutex);
+		Batch            batch;
+		batch.fn = [&fn](size_t i) { fn(i); };
+		batch.n  = n;
+		{
+			std::scoped_lock lock(m_mutex);
+			m_batch = &batch;
+			m_generation++;
+		}
+		m_cv.notify_all();
+		Work(batch);
+		std::unique_lock lock(m_mutex);
+		m_batch = nullptr;
+		m_done_cv.wait(lock, [&] { return batch.done == batch.n && batch.users == 0; });
+	}
+
+private:
+	struct Batch {
+		std::function<void(size_t)> fn;
+		size_t                      n = 0;
+		std::atomic<size_t>         next {0};
+		std::atomic<size_t>         done {0};
+		uint32_t                    users = 0; // pool threads inside the batch, under m_mutex
+	};
+
+	ReadPool() {
+		for (uint32_t i = 0; i < kThreads; i++) {
+			m_threads.emplace_back([this](std::stop_token stop) { Loop(stop); });
+		}
+	}
+	~ReadPool() {
+		{
+			std::scoped_lock lock(m_mutex);
+			for (auto& t: m_threads) {
+				t.request_stop();
+			}
+		}
+		m_cv.notify_all();
+	}
+
+	void Work(Batch& batch) {
+		for (;;) {
+			const size_t i = batch.next.fetch_add(1);
+			if (i >= batch.n) {
+				return;
+			}
+			batch.fn(i);
+			if (batch.done.fetch_add(1) + 1 == batch.n) {
+				std::scoped_lock lock(m_mutex);
+				m_done_cv.notify_all();
+			}
+		}
+	}
+
+	void Loop(const std::stop_token& stop) {
+		uint64_t         seen = 0;
+		std::unique_lock lock(m_mutex);
+		while (!stop.stop_requested()) {
+			m_cv.wait(lock, [&] { return stop.stop_requested() || (m_batch != nullptr && m_generation != seen); });
+			if (stop.stop_requested()) {
+				return;
+			}
+			seen        = m_generation;
+			Batch* batch = m_batch;
+			batch->users++;
+			lock.unlock();
+			Work(*batch);
+			lock.lock();
+			batch->users--;
+			m_done_cv.notify_all();
+		}
+	}
+
+	std::mutex                m_run_mutex;
+	std::mutex                m_mutex;
+	std::condition_variable   m_cv;
+	std::condition_variable   m_done_cv;
+	Batch*                    m_batch      = nullptr;
+	uint64_t                  m_generation = 0;
+	std::vector<std::jthread> m_threads;
+};
 
 class CommandEngine {
 public:
@@ -1223,6 +1357,17 @@ public:
 	}
 
 private:
+	void Complete(const Submission& submission, int result, uint32_t error_offset) {
+		AprShared::WriteResult(submission.result, result, error_offset);
+		AprShared::SetSubmissionComplete(submission.id);
+		if (LogAmm()) {
+			const double t = NowSeconds();
+			std::fprintf(stderr, "amm %.6f %llu ms %p done %zu commands %.3f ms after submit\n", t,
+			             static_cast<unsigned long long>(Loader::Timer::GetTimeMs()), static_cast<const void*>(this),
+			             submission.commands.size(), (t - submission.submitted) * 1000.0);
+		}
+	}
+
 	void Run(std::stop_token stop) {
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
@@ -1259,21 +1404,77 @@ private:
 			int      result       = OK;
 			uint32_t error_offset = 0;
 			if (submission.cursor < submission.commands.size()) {
-				const auto& command = submission.commands[submission.cursor++];
-				result              = ExecuteCommand(command);
-				if (result != OK) {
-					error_offset = static_cast<uint32_t>(command.record_offset);
+				// The reads from the cursor up to the next other command, together.
+				constexpr size_t kMaxReads = 64;
+				const size_t     first     = submission.cursor;
+				size_t           last      = first;
+				while (last < submission.commands.size() && last - first < kMaxReads &&
+				       std::holds_alternative<CommandBufferState::ReadFileCommand>(submission.commands[last].data)) {
+					last++;
+				}
+				if (last - first > 1) {
+					std::vector<int> results(last - first, OK);
+					ReadPool::Instance().Run(last - first, [&](size_t i) {
+						results[i] = ExecuteCommand(submission.commands[first + i]);
+					});
+					submission.cursor = last;
+					for (size_t i = 0; i < results.size(); i++) {
+						const auto& command = submission.commands[first + i];
+						LogCommand(command, results[i]);
+						if (results[i] != OK) {
+							result            = results[i];
+							error_offset      = static_cast<uint32_t>(command.record_offset);
+							submission.cursor = first + i + 1;
+							break;
+						}
+					}
+				} else {
+					const auto& command = submission.commands[submission.cursor++];
+					result              = ExecuteCommand(command);
+					LogCommand(command, result);
+					if (result != OK) {
+						error_offset = static_cast<uint32_t>(command.record_offset);
+					}
 				}
 			}
 			const bool complete = result != OK || submission.cursor == submission.commands.size();
 			if (complete) {
-				AprShared::WriteResult(submission.result, result, error_offset);
-				AprShared::SetSubmissionComplete(submission.id);
+				Complete(submission, result, error_offset);
 			}
 			lock.lock();
 			if (complete) {
 				ready->pop_front();
 			}
+		}
+	}
+
+	void LogCommand(const CommandBufferState::Command& entry, int result) const {
+		if (!LogAmm()) {
+			return;
+		}
+		const double t = NowSeconds();
+		if (const auto* m = std::get_if<CommandBufferState::AmmMapCommand>(&entry.data)) {
+			std::fprintf(stderr, "amm %.6f %p map kind %u va 0x%llx size 0x%llx dmem 0x%llx type %d prot 0x%x -> 0x%x\n", t,
+			             static_cast<const void*>(this), static_cast<unsigned>(m->kind), static_cast<unsigned long long>(m->va),
+			             static_cast<unsigned long long>(m->size), static_cast<unsigned long long>(m->dmem_offset), m->type,
+			             static_cast<unsigned>(m->prot), static_cast<unsigned>(result));
+		} else if (const auto* w = std::get_if<CommandBufferState::WaitCommand>(&entry.data)) {
+			std::fprintf(stderr, "amm %.6f %p wait %s 0x%llx cmp %u value 0x%llx\n", t, static_cast<const void*>(this),
+			             w->is_counter ? "counter" : "address", static_cast<unsigned long long>(w->source), static_cast<unsigned>(w->compare),
+			             static_cast<unsigned long long>(w->value));
+		} else if (const auto* a = std::get_if<CommandBufferState::WriteAddressCommand>(&entry.data)) {
+			std::fprintf(stderr, "amm %.6f %p write 0x%llx = 0x%llx\n", t, static_cast<const void*>(this),
+			             static_cast<unsigned long long>(a->address), static_cast<unsigned long long>(a->value));
+		} else if (const auto* c = std::get_if<CommandBufferState::WriteCounterCommand>(&entry.data)) {
+			std::fprintf(stderr, "amm %.6f %p counter %u = 0x%x\n", t, static_cast<const void*>(this), static_cast<unsigned>(c->index),
+			             c->value);
+		} else if (const auto* r = std::get_if<CommandBufferState::ReadFileCommand>(&entry.data)) {
+			std::filesystem::path host_path;
+			AprShared::TryGetHostPath(r->file_id, &host_path);
+			std::fprintf(stderr, "amm %.6f %llu ms %p read file 0x%x dst 0x%llx size 0x%llx -> 0x%x off 0x%llx %s\n", t,
+			             static_cast<unsigned long long>(Loader::Timer::GetTimeMs()), static_cast<const void*>(this), r->file_id, static_cast<unsigned long long>(r->destination),
+			             static_cast<unsigned long long>(r->size), static_cast<unsigned>(result),
+			             static_cast<unsigned long long>(r->file_offset), host_path.filename().string().c_str());
 		}
 	}
 
@@ -1317,7 +1518,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	static CommandEngine apr_engine(7);
 	static CommandEngine amm_engine(3);
 	(amm ? amm_engine : apr_engine)
-	    .Submit(priority, {std::move(state.commands), 0, result, id});
+	    .Submit(priority, {std::move(state.commands), 0, result, id, LogAmm() ? NowSeconds() : 0.0});
 	return OK;
 }
 
@@ -1601,11 +1802,13 @@ MeasureCommandSizeWriteAddressFromCounterPairOnCompletion(volatile uint64_t*, ui
 	return 0x20;
 }
 
-static uint64_t KYTY_SYSV_ABI MeasureCommandSizeWriteCounterOnCompletion(uint8_t, uint8_t, uint64_t,
-                                                                         uint8_t) {
+static uint64_t KYTY_SYSV_ABI MeasureCommandSizeWriteCounterOnCompletion(uint8_t index, uint32_t value) {
 	PRINT_NAME();
 
-	return 0x20;
+	if (!IsApplicationCounter(index)) {
+		return static_cast<uint32_t>(LibKernel::KERNEL_ERROR_EINVAL);
+	}
+	return WriteCounterOnCompletionRecordSize(value);
 }
 
 static int64_t KYTY_SYSV_ABI MeasureAmmCommandSizeMap(uint64_t, uint64_t, int32_t, int32_t) {
@@ -1951,11 +2154,28 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* command_buffer, uint8_t
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buffer, uint8_t,
-                                                               uint8_t, uint64_t, uint8_t) {
+// Writes `value` to counter `index` once the commands before it are done (the engine runs them in order); a stream of
+// the other engine can wait for it (CommandBufferWaitOnCounter).
+static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buffer, uint8_t index, uint32_t value) {
 	PRINT_NAME();
 
-	return AppendNoOpCommand(command_buffer, 0x20);
+	if (command_buffer == nullptr) {
+		return LibKernel::KERNEL_ERROR_EPERM;
+	}
+	if (!IsApplicationCounter(index)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	uint32_t type = 0;
+	if (!AprShared::ReadGuest(reinterpret_cast<uint64_t>(command_buffer) + COMMAND_BUFFER_TYPE_OFFSET, &type)) {
+		return LibKernel::KERNEL_ERROR_EFAULT;
+	}
+	if ((type & APR_TYPE_MAP_ACTIVE) != 0) {
+		return LibKernel::KERNEL_ERROR_EPERM;
+	}
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), CommandBufferState::WriteCounterCommand {index, value},
+	                           WriteCounterOnCompletionRecordSize(value))
+	           ? OK
+	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void*              command_buffer,
@@ -2279,6 +2499,52 @@ static int KYTY_SYSV_ABI AmmCommandBufferUnmap(void* command_buffer, uint64_t va
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
+static int AppendAmmPrtCommand(void* command_buffer, AmmCommandKind kind, uint64_t va,
+                               uint64_t size, int32_t type, int32_t prot, uint64_t record_size) {
+	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	CommandBufferState::AmmMapCommand command {};
+	command.kind = kind;
+	command.va   = va;
+	command.size = size;
+	command.type = type;
+	command.prot = prot;
+
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command, record_size)
+	           ? OK
+	           : LibKernel::KERNEL_ERROR_EBUSY;
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferMapAsPrt(void* command_buffer, uint64_t va,
+                                                  uint64_t size) {
+	PRINT_NAME();
+
+	return AppendAmmPrtCommand(command_buffer, AmmCommandKind::MapPrt, va, size, 0, 0,
+	                           AMM_MAP_PRT_RECORD_SIZE);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferAllocatePaForPrt(void* command_buffer, uint64_t va,
+                                                          uint64_t size, int32_t type,
+                                                          int32_t prot) {
+	PRINT_NAME();
+
+	if ((prot & ~AMM_PRT_PROT_MASK) != 0) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	return AppendAmmPrtCommand(command_buffer, AmmCommandKind::AllocatePrt, va, size, type, prot,
+	                           AMM_ALLOCATE_PRT_RECORD_SIZE);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferUnmapToPrt(void* command_buffer, uint64_t va,
+                                                    uint64_t size) {
+	PRINT_NAME();
+
+	return AppendAmmPrtCommand(command_buffer, AmmCommandKind::UnmapToPrt, va, size, 0, 0,
+	                           AMM_UNMAP_TO_PRT_RECORD_SIZE);
+}
+
 static int KYTY_SYSV_ABI AmmGiveDirectMemory(int64_t search_start, int64_t search_end,
                                              uint64_t size, uint64_t align, int32_t usage,
                                              int64_t* dmem_offset) {
@@ -2462,6 +2728,9 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("8TBE+9XCZbI", Ampr::AmmCommandBufferMapDirect);
 	LIB_FUNC("kOfZlhbVAkc", Ampr::AmmCommandBufferMapDirectWithGpuMaskId);
 	LIB_FUNC("M-VFI2DJWQA", Ampr::AmmCommandBufferUnmap);
+	LIB_FUNC("ZJCgt+aPHAU", Ampr::AmmCommandBufferMapAsPrt);
+	LIB_FUNC("d3lKWPM6odc", Ampr::AmmCommandBufferAllocatePaForPrt);
+	LIB_FUNC("3A2X6OCHtnA", Ampr::AmmCommandBufferUnmapToPrt);
 	LIB_FUNC("lwS-7y3jcBI", Ampr::AmmSubmitCommandBuffer);
 	LIB_FUNC("NnKhlMJtIsI", Ampr::AmmSubmitCommandBufferAndGetId);
 	LIB_FUNC("OJf3vCckPAM", Ampr::AmmSubmitCommandBufferAndGetResult);
