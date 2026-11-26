@@ -655,13 +655,14 @@ public:
 				return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
 			}();
 			const bool flush = flush_env == 1 || (flush_env == -1 && m_kfd_tlb_flush);
-			if (const uint64_t changes = m_gem->VaChanges(); flush && changes != m_kfd_va_changes) {
+			m_gem->RefreshVaCompletion();
+            if (const uint64_t changes = m_gem->VaChanges(); flush && m_kfd_va_changes.Needs(changes)) {
 				const double tf = NowSec();
 				const bool   ok = m_kfd_tlb_flush ? m_kfd_tlb_flush() : m_gem->FlushKfdTlb();
-				m_kfd_va_changes = changes;
-				if (ok) {
-					m_gem->ReleaseRetired(changes);
-				}
+                m_kfd_va_changes.Acknowledge(changes,ok);
+                if (ok && !m_gem->HasDelayedVaCompletion()) {
+                    m_gem->ReleaseRetired(changes);
+                }
 				if (m_kfd_tlb_flushes++ < 8 || !ok) {
 					std::fprintf(stderr, "NativeSubmitter: KFD TLB flush after GEM_VA changes %s, %.1f ms\n", ok ? "done" : "FAILED",
 					             (NowSec() - tf) * 1e3);
@@ -1205,7 +1206,7 @@ private:
 	KfdQueue*   m_kfd_relay = nullptr; // CreateKfdRelay
 	uint32_t    m_kfd_rings = 0;                     // ring indexes whose submissions go to KFD queues
 	uint32_t    m_kfd_count = 0;                     // KFD queues created (EnableKfdQueues)
-	uint64_t    m_kfd_va_changes = 0;                // GemBacking::VaChanges at the last KFD TLB flush
+	VmFlushGeneration m_kfd_va_changes;                // GemBacking::VaChanges at the last KFD TLB flush
 	uint32_t    m_kfd_tlb_flushes = 0;
 	std::array<uint32_t, kMaxKfdQueues> m_kfd_priority = [] {
 		std::array<uint32_t, kMaxKfdQueues> a {};

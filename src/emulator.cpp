@@ -177,6 +177,13 @@ void Run(const RunOptions& options) {
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
 
+	// Homebrew installed under data/homebrew/<title> can read shared assets from /data.
+	const auto homebrew = options.app0_dir.parent_path();
+	const auto data = homebrew.parent_path();
+	if (homebrew.filename() == "homebrew" && data.filename() == "data") {
+		Libs::LibKernel::FileSystem::Mount(data, "/data", true);
+	}
+
 	MountSandboxDirs();
 
 	Loader::AddContentLoad(options.addcont_dir, options.addcont, title_id);

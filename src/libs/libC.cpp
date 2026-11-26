@@ -630,7 +630,7 @@ static KYTY_SYSV_ABI int snprintf(VA_ARGS) {
 int KYTY_SYSV_ABI fflush(FILE* stream) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(stream != stdout);
+	EXIT_NOT_IMPLEMENTED(stream != nullptr && stream != stdout);
 
 	return ::fflush(stream);
 }

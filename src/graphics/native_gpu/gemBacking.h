@@ -15,6 +15,7 @@
 #if KYTY_GEM_BACKING_SUPPORTED
 
 #include "graphics/native_gpu/gpuMappingIndex.h"
+#include "graphics/native_gpu/vmCompletionTracker.h"
 
 #include <atomic>
 #include <cerrno>
@@ -554,7 +555,7 @@ public:
 		if (size == 0 || !EnsureRange(offset, size)) {
 			return false;
 		}
-		std::lock_guard<std::mutex> lock(m_lock);
+		std::unique_lock<std::mutex> lock(m_lock);
 		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		VaSync                      va_sync(*this, !InPrtApertureUnlocked(vaddr, size));
 		const bool                  over_prt = PreSplitNetUnlocked(vaddr, size);
@@ -577,9 +578,17 @@ public:
 		}
 		// Publish only after the existing page-table wait. Unrelated lookups can proceed while
 		// it waits; a pending/replaced range is not advertised as ready for GPU writes.
-		va_sync.Finish();
-		if (ok) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true});
+        if (VmUnlockedWaitWanted() && m_va_syncobj && va_sync.on && m_va_point!=va_sync.start) {
+            const uint64_t point=m_va_point;
+            va_sync.on=false; // destructor does not read shared state after unlock
+            if(ok) m_mapping_index.Replace(GpuMappingIndex::Kind::Direct,{vaddr,vaddr+size,true,point});
+            lock.unlock();
+            WaitVaPointUnlocked(point,vaddr,size);
+            return ok;
+        }
+        va_sync.Finish();
+        if (ok) {
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true, VmCompletionWanted() && m_va_syncobj ? m_va_point : 0});
 		}
 		return ok;
 	}
@@ -1110,7 +1119,7 @@ public:
 		if (vaddr == 0 || size == 0) {
 			return false;
 		}
-		std::lock_guard<std::mutex> lock(m_lock);
+		std::unique_lock<std::mutex> lock(m_lock);
 		VaSync                      va_sync(*this);
 		std::vector<GpuMappingIndex::Range> pending;
 		ClearExternalRangeUnlocked(vaddr, size, pending);
@@ -1132,8 +1141,16 @@ public:
 			}
 			any = RegisterExternalUnlocked(s, sz, gpu_write && writable, pending) || any;
 		});
-		va_sync.Finish();
-		for (const auto& range: pending) {
+        if (VmUnlockedWaitWanted() && m_va_syncobj && va_sync.on && m_va_point!=va_sync.start) {
+            const uint64_t point=m_va_point;
+            va_sync.on=false;
+            for(const auto& range:pending) m_mapping_index.Replace(GpuMappingIndex::Kind::External,range);
+            lock.unlock();
+            WaitVaPointUnlocked(point,vaddr,size);
+            return any;
+        }
+        va_sync.Finish();
+        for (const auto& range: pending) {
 			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
 		}
 		return any;
@@ -1169,7 +1186,62 @@ public:
 	// mapping of an address nothing mapped needs no flush, and that is most of a title's mapping;
 	// counting every GEM_VA flushed (and with it preempted every KFD queue) all the time.
 	[[nodiscard]] uint64_t VaChanges() const { return m_va_changes.load(std::memory_order_acquire); }
-	void MarkVaStale() const { m_va_changes.fetch_add(1, std::memory_order_release); }
+    void MarkVaStale() const { m_va_changes.fetch_add(1, std::memory_order_release); }
+    static bool VmCompletionWanted() {
+        static const bool enabled=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_VM_COMPLETION");return v && v[0]=='1';}();
+        return enabled;
+    }
+    static bool VmUnlockedWaitWanted() {
+        static const bool enabled=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_VM_UNLOCKED_WAIT");return v && v[0]=='1';}();
+        return VmCompletionWanted() && enabled;
+    }
+    // Called after the mapping writer releases m_lock. Wait for the accepted
+    // point of this particular transaction, not a later unrelated mapping.
+    // Keep counters independent of the lock-protected legacy wait diagnostics.
+    void WaitVaPointUnlocked(uint64_t point,uint64_t addr,uint64_t size) const {
+        const uint32_t handle=m_va_syncobj;
+        struct timespec now {};
+        clock_gettime(CLOCK_MONOTONIC,&now);
+        const int64_t start=int64_t(now.tv_sec)*1000000000+now.tv_nsec;
+        struct drm_syncobj_timeline_wait w {};
+        w.handles=reinterpret_cast<uintptr_t>(&handle);
+        w.points=reinterpret_cast<uintptr_t>(&point);
+        w.timeout_nsec=start+50000000;
+        w.count_handles=1;
+        w.flags=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL|DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+        const int r=Ioctl(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,&w);
+        const auto count=m_unlocked_waits.fetch_add(1,std::memory_order_relaxed)+1;
+        if(!r)ObserveVaCompletion(point);
+        else {
+            if(m_vm_completion.Delay(point))MarkVaStale();
+            std::fprintf(stderr,"VM_UNLOCKED_TIMEOUT point=%llu va=0x%llx size=0x%llx err=%d count=%llu\n",
+                (unsigned long long)point,(unsigned long long)addr,(unsigned long long)size,r,(unsigned long long)count);
+        }
+        if(count==1 || count%10000==0)std::fprintf(stderr,"VM_UNLOCKED_WAIT count=%llu\n",(unsigned long long)count);
+    }
+    void ObserveVaCompletion(uint64_t point) const {
+        if(!VmCompletionWanted())return;
+        if(m_vm_completion.Complete(point)) {
+            MarkVaStale();
+            std::fprintf(stderr,"VM_COMPLETION acknowledged=%llu invalidate_again=1\n",(unsigned long long)point);
+        }
+        m_mapping_index.Confirm(point);
+    }
+    // No backing lock or blocking GPU wait on the submission thread. Query
+    // only while a previously timed-out update has not been acknowledged.
+    void RefreshVaCompletion() const {
+        if(!VmCompletionWanted() || !m_va_syncobj || !m_vm_completion.HasDelayed())return;
+        const uint32_t handle=m_va_syncobj;
+        uint64_t point=0;
+        struct drm_syncobj_timeline_array q {};
+        q.handles=reinterpret_cast<uintptr_t>(&handle);
+        q.points=reinterpret_cast<uintptr_t>(&point);
+        q.count_handles=1;
+        if(Ioctl(DRM_IOCTL_SYNCOBJ_QUERY,&q)==0)ObserveVaCompletion(point);
+    }
+    bool HasDelayedVaCompletion() const {
+        return VmCompletionWanted() && m_vm_completion.HasDelayed();
+    }
 
 	// A buffer whose GPU mappings moved elsewhere is freed only once KFD queues no longer translate to it. A CS job
 	// can not reach it (freeing an always-valid buffer syncs to every submission of the VM), but a KFD queue keeps its
@@ -1661,8 +1733,7 @@ private:
 		}
 		m_va_syncobj = c.handle;
 		// A CLEAR of a range nothing maps is a no-op that still installs a fence where the kernel takes the timeline.
-		VaOp(AMDGPU_VA_OP_CLEAR, 0, kVaProbeAddress, 0, 0x1000);
-		if (!WaitVaUpdates(200)) {
+		if (VaOp(AMDGPU_VA_OP_CLEAR, 0, kVaProbeAddress, 0, 0x1000)!=0 || !WaitVaUpdates(200)) {
 			std::fprintf(stderr, "GemBacking: no GEM_VA update fences from this kernel; mappings return before their page "
 			                     "table updates\n");
 			struct drm_syncobj_destroy d {};
@@ -1731,9 +1802,14 @@ private:
 				             static_cast<unsigned long long>(m_va_waits), ops.c_str());
 			}
 		}
-		return r == 0;
-	}
-	// In a mapping call, after its lock: on leaving, waits for the page-table updates its VaOps started (and every
+        if (r==0) ObserveVaCompletion(point);
+        else if(VmCompletionWanted()) {
+            if(m_vm_completion.Delay(point)) MarkVaStale();
+            std::fprintf(stderr,"VM_COMPLETION deferred=%llu\n",(unsigned long long)point);
+        }
+        return r == 0;
+    }
+    // In a mapping call, after its lock: on leaving, waits for the page-table updates its VaOps started (and every
 	// one before them, which run in order): views, promotions (the dummy's garbage read as descriptors sent GT7's
 	// waves to random addresses), external ranges, an aperture change. Not a view inside a PRT aperture, whose holes
 	// read zeros until the update lands (Demon's Souls maps sparse textures there constantly: 2 ms a frame waiting),
@@ -1746,9 +1822,9 @@ private:
 		explicit VaSync(const GemBacking& b, bool wait = true): g(b), start(b.m_va_point), on(wait) {}
 		~VaSync() { Finish(); }
 		void Finish() {
-			if (on && g.m_va_point != start) {
-				g.WaitVaUpdates();
-			}
+            if (on && g.m_va_point != start) {
+                g.WaitVaUpdates();
+            }
 			on = false;
 		}
 		VaSync(const VaSync&)            = delete;
@@ -1784,8 +1860,7 @@ private:
 		v.map_size     = size;
 		if (m_va_syncobj != 0) {
 			v.vm_timeline_syncobj_out = m_va_syncobj;
-			v.vm_timeline_point       = ++m_va_point;
-			m_va_recent[m_va_point % m_va_recent.size()] = {m_va_point, op, handle == m_dummy.handle ? 2u : handle != 0 ? 1u : 0u, size};
+			v.vm_timeline_point       = ++m_va_next_point;
 		}
 		if (m_va_trace != nullptr) {
 			m_va_trace->push_back({op, handle, vaddr, size, page_flags});
@@ -1793,8 +1868,12 @@ private:
 		const int r = Ioctl(m_va_syncobj != 0 ? static_cast<unsigned long>(DRM_IOW(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_VA, GemVaTimeline))
 		                                      : static_cast<unsigned long>(DRM_IOCTL_AMDGPU_GEM_VA),
 		                    &v);
-		if (r != 0) {
-			std::fprintf(stderr, "GemBacking: GEM_VA op %u at 0x%llx (+0x%llx) failed: %s\n", op,
+        if(r==0 && v.vm_timeline_point) {
+            m_va_point=v.vm_timeline_point;
+            m_va_recent[m_va_point % m_va_recent.size()] = {m_va_point, op, handle == m_dummy.handle ? 2u : handle != 0 ? 1u : 0u, size};
+        }
+        if (r != 0) {
+            std::fprintf(stderr, "GemBacking: GEM_VA op %u at 0x%llx (+0x%llx) failed: %s\n", op,
 			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
 			             std::strerror(-r));
 		}
@@ -2766,7 +2845,7 @@ private:
 			MarkVaStale(); // a KFD queue may hold the PRT translations (zeros) of the hole
 		}
 		m_external.emplace(vaddr, External {vaddr + size, u.handle, gpu_write});
-		pending.push_back({vaddr, vaddr + size, gpu_write});
+		pending.push_back({vaddr, vaddr + size, gpu_write, VmCompletionWanted() && m_va_syncobj ? m_va_point : 0});
 		return true;
 	}
 
@@ -3029,7 +3108,10 @@ private:
 
 	int                           m_drm_fd = -1;
 	uint32_t                      m_va_syncobj = 0;       // GEM_VA update fences (InitVaTimeline), 0 without
-	mutable uint64_t              m_va_point   = 0;       // the last VaOp's timeline point
+    mutable uint64_t m_va_point=0; // latest accepted VaOp, under backing lock
+    mutable uint64_t m_va_next_point=0; // unique request sequence (including failures)
+    mutable VmCompletionTracker m_vm_completion;
+    mutable std::atomic<uint64_t> m_unlocked_waits{0};
 	mutable uint64_t              m_va_waits   = 0;       // WaitVaUpdates calls
 	mutable uint32_t              m_va_slow    = 0;       // slow or failed ones logged
 	struct VaRecent {
@@ -3061,7 +3143,7 @@ private:
 	std::vector<Block>            m_blocks;
 	std::map<uint64_t, View>      m_views;     // guest VA -> view of the backing
 	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
-	GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
+	mutable GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
 	Bo                            m_dummy;     // GPU target of every non-resident block
 	uint8_t*                      m_dummy_cpu = nullptr;
 	static inline std::atomic<uint32_t> s_promoting {0}; // blocks being moved right now

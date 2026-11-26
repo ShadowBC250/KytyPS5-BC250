@@ -607,14 +607,15 @@ public:
 	static constexpr uint32_t kEventBit = 1u << 27u;
 
 	// True once the log is registered; false on a kernel without it (ENOTTY) or without KFD.
-	bool Open(int kfd_fd) {
+	bool Open(int kfd_fd, void* user_signal_page=nullptr) {
 		struct kfd_ioctl_create_event_args a {};
 		a.event_type = KFD_IOC_EVENT_SIGNAL;
 		a.auto_reset = 1;
 		if (kfd_fd < 0 || ::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0 || a.event_page_offset == 0) {
 			return false;
 		}
-		void* page = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(a.event_page_offset));
+		void* page = user_signal_page != nullptr ? user_signal_page :
+            ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(a.event_page_offset));
 		if (page == MAP_FAILED) {
 			std::fprintf(stderr, "KfdEopLog: signal page mmap failed: %s\n", std::strerror(errno));
 			return false;
@@ -627,12 +628,14 @@ public:
 			if (errno != ENOTTY) {
 				std::fprintf(stderr, "KfdEopLog: registering the log failed: %s\n", std::strerror(errno));
 			}
-			::munmap(page, kPageBytes);
+			if(user_signal_page==nullptr) ::munmap(page,kPageBytes);
 			return false;
 		}
 		m_fd    = kfd_fd;
 		m_event = a.event_id;
 		m_slots = static_cast<volatile uint64_t*>(page);
+        std::fprintf(stderr,"KFD_EOP_LOG: registered event %u, head=%llu tail=%llu dropped=%llu\n",m_event,
+          (unsigned long long)m_slots[kHead],(unsigned long long)m_slots[kTail],(unsigned long long)m_slots[kDropped]);
 		return true;
 	}
 

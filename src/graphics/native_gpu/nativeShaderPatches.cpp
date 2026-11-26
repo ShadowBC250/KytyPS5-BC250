@@ -55,7 +55,23 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	for (const auto& finding: scan.findings)
 		needs_patch |= finding.kind == ScanKind::UnknownOpcode && finding.enc == ScanEnc::VOP3 &&
 		               finding.op == 0x182;
-	if (!needs_patch) return true;
+	const bool other_patch = needs_patch;
+    // Explicitly opt-in A/B experiment. The PS5's adjustment flag is not
+    // implemented by gfx1013's public ISA. Ordinary sampling preserves the
+    // operands and instruction length but is not a proven equivalent.
+    const char* sample_control = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
+    const bool sample_on = sample_control && sample_control[0]=='1';
+    std::vector<uint32_t> sample_sites;
+    if(sample_on) {
+        for(uint32_t dw=0;dw<original.size();++dw) {
+            if(!scan.IsStart(dw)) continue;
+            const uint32_t w=original[dw];
+            if((w>>26)!=0x3cu) continue;
+            const uint32_t op=((w>>18)&0x7fu)|((w&1u)<<7u);
+            if(op==0xa0u || op==0xa5u) sample_sites.push_back(dw);
+        }
+    }
+    if (!needs_patch && sample_sites.empty()) return true;
 
 	auto refuse = [&](const char* why) {
 		std::fprintf(stderr, "native shader: instruction patch refused for %p: %s\n",
@@ -70,7 +86,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 				std::fclose(f);
 			}
 		}
-		return false;
+		return !other_patch;
 	};
 	if (scan.decode_error || scan.truncated || scan.Count(ScanKind::PcRelOutside) ||
 	    scan.Count(ScanKind::IndirectBranch) || scan.Count(ScanKind::BranchOutOfRange) ||
@@ -123,7 +139,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	const auto plan = PlanNativeVgprs(resource->value, wave, 0);
 	if (!plan) return refuse("no free VGPRs");
 
-	using Key = std::pair<uint32_t, std::vector<uint32_t>>;
+	using Key = std::pair<uint64_t, uint32_t>;
 	struct Allocation {
 		uint64_t address;
 		uint32_t size;
@@ -133,27 +149,56 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	// Never evict code while a submitted IB can still refer to it. Kernel/OS
 	// process teardown owns these mappings; no static destructor unmaps them.
 	static std::mutex                mutex;
-	static std::map<Key, Allocation> cache;
+	static std::multimap<Key, Allocation> cache;
 	static uint64_t                  retained = 0;
 	constexpr uint64_t               limit    = 128 * 1024 * 1024;
 	std::lock_guard                  lock(mutex);
-	Key                              key {plan->original_count, original};
-	auto                             it = cache.find(key);
-	if (it == cache.end()) {
-		auto patched = PatchNativeInstructions(original, plan->original_count);
+	{
+		ShaderPatchResult patched;
+        if(other_patch) {
+            patched=PatchNativeInstructions(original,plan->original_count);
+        } else {
+            patched.code=original;
+        }
+        if(!patched.unsupported_sites && !patched.decode_error) {
+            for(uint32_t dw:sample_sites) {
+                // Integer/float lowerings keep original offsets. Verify the
+                // actual opcode at each site before changing its high bit.
+                if(patched.code[dw]!=original[dw]) continue;
+                patched.code[dw]&=~1u;
+                ++patched.patched_sites;
+            }
+            if(!sample_sites.empty())
+                std::fprintf(stderr,"NATIVE_SAMPLE_EXPERIMENT code=%p candidates=%zu\n",
+                  const_cast<const void*>(shader->code),sample_sites.size());
+        }
 		if (patched.unsupported_sites || patched.decode_error)
 			return refuse("unsupported operand form, control flow or register allocation");
 		if (!patched.patched_sites ||
 		    !PlanNativeVgprs(resource->value, wave, patched.scratch_vgprs))
 			return refuse("no replacement or insufficient private VGPRs");
-		const uint64_t bytes = (uint64_t(patched.code.size()) * 4 + 4095) & ~uint64_t(4095);
-		if (bytes + original_bytes > limit - retained)
+		const uint64_t payload = uint64_t(patched.code.size()) * 4;
+        uint64_t hash = 14695981039346656037ull;
+        for(uint32_t w:patched.code) { hash ^= w; hash *= 1099511628211ull; }
+        Key key{hash,patched.scratch_vgprs};
+        const auto [first,last]=cache.equal_range(key);
+        for(auto it=first;it!=last;++it) {
+            const auto& entry=it->second;
+            if(entry.size==payload && std::memcmp(reinterpret_cast<const void*>(entry.address),patched.code.data(),payload)==0) {
+                shader->code=reinterpret_cast<const void*>(entry.address);
+                if(patched_size) *patched_size=entry.size;
+                resource->value=PlanNativeVgprs(resource->value,wave,entry.scratch)->resource1;
+                return true;
+            }
+        }
+        const uint64_t bytes=(payload+4095)&~uint64_t(4095);
+		if (bytes > limit - retained)
 			return refuse("shader cache budget exhausted");
 		// The new VirtualMemory API only maps fixed addresses. Reserve a low, GPU-addressable
 		// host VA without replacing another mapping; keep allocations until process teardown.
 		// The 64 KiB stepping also prevents a failed attempt from reusing an old shader address.
-		static std::atomic<uint64_t> next_shader_va {0x000000FC00000000ULL};
-		constexpr uint64_t kVaFloor = 0x000000A000000000ULL;
+		static std::atomic<uint64_t> next_shader_va {0x000000FF00000000ULL};
+		constexpr uint64_t kVaFloor = 0x000000FC00000000ULL;
 		const uint64_t step = (bytes + 65535) & ~uint64_t(65535);
 		uint64_t address = 0;
 		for (int attempt = 0; attempt < 256; ++attempt) {
@@ -173,22 +218,19 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 			Common::VirtualMemory::Free(address, bytes);
 			return refuse("GPU shader mapping failed");
 		}
-		it = cache
-		         .emplace(std::move(key),
-		                  Allocation {address, static_cast<uint32_t>(patched.code.size() * 4),
-		                              patched.patched_sites, patched.scratch_vgprs})
-		         .first;
-		retained += bytes + original_bytes;
+		auto it=cache.emplace(key,Allocation{address,static_cast<uint32_t>(payload),patched.patched_sites,patched.scratch_vgprs});
+        retained += bytes;
+        if(cache.size()%1000==0) std::fprintf(stderr,"NATIVE_SHADER_CACHE entries=%zu retained_MiB=%.2f\n",cache.size(),double(retained)/1048576.0);
 		std::fprintf(stderr,
 		             "native shader: lowered %u instruction site(s), wave%u, VGPRs %u -> "
 		             "%u, %p -> %p\n",
 		             patched.patched_sites, wave, plan->original_count,
 		             plan->original_count + patched.scratch_vgprs,
 		             const_cast<const void*>(shader->code), reinterpret_cast<void*>(address));
-	}
-	shader->code = reinterpret_cast<const void*>(it->second.address);
-	if (patched_size) *patched_size = it->second.size;
-	resource->value = PlanNativeVgprs(resource->value, wave, it->second.scratch)->resource1;
+    shader->code=reinterpret_cast<const void*>(it->second.address);
+    if(patched_size) *patched_size=it->second.size;
+    resource->value=PlanNativeVgprs(resource->value,wave,it->second.scratch)->resource1;
+    }
 #endif
 	return true;
 }
