@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+
 namespace Libs {
 
 namespace AprShared {
@@ -546,7 +547,7 @@ constexpr uint64_t READ_SCATTER_RECORD_SIZE      = 0x0c;
 constexpr uint64_t READ_GATHER_SCATTER_SIZE      = 0x10;
 constexpr uint64_t READ_GATHER_SCATTER_SIZE_EXT  = 0x14;
 constexpr uint64_t RESET_GATHER_SCATTER_SIZE     = 0x04;
-constexpr uint64_t KERNEL_EVENT_RECORD_SIZE      = 0x20;
+constexpr uint64_t KERNEL_EVENT_RECORD_SIZE      = 0x14;
 constexpr uint64_t APR_MAP_BEGIN_RECORD_SIZE     = 0x0c;
 constexpr uint64_t APR_MAP_DIRECT_BEGIN_SIZE     = 0x10;
 constexpr uint64_t APR_MAP_END_RECORD_SIZE       = 0x04;
@@ -606,6 +607,7 @@ struct CommandBufferState {
 	struct WriteAddressCommand {
 		uint64_t address = 0;
 		uint64_t value   = 0;
+        enum class Source : uint8_t { Immediate, Counter, CounterPair } source=Source::Immediate;
 	};
 	struct WaitCommand {
 		uint64_t source;
@@ -824,6 +826,25 @@ static uint64_t AprReadFileRecordSize(uint64_t file_offset) {
 	return (file_offset >> 32u) != 0 ? READ_FILE_RECORD_SIZE_EXT : READ_FILE_RECORD_SIZE;
 }
 
+static constexpr uint64_t WaitAddressRecordSize(uint64_t value) {
+    return value==0 ? 8u : value<=UINT32_MAX ? 12u : 16u;
+}
+static constexpr uint64_t WaitCounterRecordSize(uint8_t access,uint64_t value,uint8_t mask_op,uint64_t mask) {
+    if(access==1 && value<=0xff && mask_op==0) return 4;
+    if(value<=0xffff && (mask_op==0 || mask<0x10000)) return 8;
+    if(value<=UINT32_MAX && (mask_op==0 || mask<=UINT32_MAX)) return mask_op?12:8;
+    return mask_op?20:12;
+}
+static constexpr uint64_t WriteCounterRecordSize(uint8_t access,uint64_t value,uint8_t operation) {
+    const unsigned bits=access==0?64:access==1?32:access<4?16:8;
+    const uint64_t narrowed=bits==64?value:value&((uint64_t(1)<<bits)-1);
+    if(access==1 && operation==0 && narrowed<0x1000) return 4;
+    return narrowed<=UINT32_MAX?8:12;
+}
+static constexpr uint64_t CounterAddressRecordSize(uint8_t index) {
+    return index<4?8u:12u;
+}
+
 static uint64_t WriteAddressRecordSize(uint64_t value) {
 	return value <= 3 ? 8 : value < (uint64_t {1} << 34) ? 12 : 16;
 }
@@ -994,6 +1015,39 @@ static bool InitializeAprReservedState(uint64_t command_buffer, uint64_t reserve
 	return WriteGuestZero64Validated(reserved_state0) && WriteGuestZero64Validated(reserved_state1);
 }
 
+static constexpr std::array<uint32_t,6> EncodeAprReadRecord(uint8_t kind,uint32_t id,
+    uint64_t addr,uint64_t size,uint64_t offset,uint64_t record_size) {
+    std::array<uint32_t,6> w{};
+    const uint32_t n=uint32_t(record_size/4);
+    const uint32_t off_lo=uint32_t(offset);
+    const uint32_t off_hi=uint32_t(offset>>32u)&0xffu;
+    const uint32_t addr_hi=uint32_t(addr>>32u)&0xffffu;
+    const uint32_t split=(off_lo&0xfffc0000u)|addr_hi;
+    switch(kind) {
+    case 0x17: // ordinary read, original VA 0x3470
+        w[0]=0x28u|(((n+7u)<<8u)&0x700u)|((off_lo<<12u)&0x3ffff000u);
+        w[1]=uint32_t(size-1u);w[2]=id&0x7fffffffu;w[3]=uint32_t(addr);w[4]=split;w[5]=off_hi;
+        break;
+    case 0x18: // gather, original VA 0x35d0
+        w[0]=0x29u|(((((n+3u)<<8u)+(off_lo<<12u)))&0x3ffff300u);
+        w[1]=uint32_t(size-1u);w[2]=uint32_t(offset>>18u)&0x3fffffu;
+        break;
+    case 0x19: // scatter, original VA 0x36d0
+        w[0]=0x22au|((addr_hi<<12u)&0x0ffff000u);
+        w[1]=uint32_t(size-1u);w[2]=uint32_t(addr);
+        break;
+    case 0x1a: // gather-scatter, original VA 0x37a0
+        w[0]=0x2bu|(((((n+7u)<<8u)+(off_lo<<12u)))&0x3ffff700u);
+        w[1]=uint32_t(size-1u);w[2]=uint32_t(addr);w[3]=split;w[4]=off_hi;
+        break;
+    }
+    return w;
+}
+static constexpr std::array<uint32_t,5> EncodeAprEvent(uint64_t eq,int32_t id,uint64_t data,bool mode) {
+    return {uint32_t((eq>>16u)&0xffff0000u)|(mode?0x478u:0x408u),
+        uint32_t(eq),uint32_t(id),uint32_t(data),uint32_t(data>>32u)};
+}
+
 static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32_t file_id,
                                  uint64_t destination, uint64_t size, uint64_t file_offset,
                                  uint64_t record_size) {
@@ -1009,9 +1063,9 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 	}
 
 	const auto record_offset = state.write_offset;
-	std::memset(reinterpret_cast<void*>(state.buffer + record_offset), 0,
-	            static_cast<size_t>(record_size));
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), &opcode, sizeof(opcode));
+	const auto record=EncodeAprReadRecord(opcode,file_id,destination,size,file_offset,record_size);
+    if(record_size>sizeof(record) || record[0]==0) return false;
+    std::memcpy(reinterpret_cast<void*>(state.buffer+record_offset),record.data(),static_cast<size_t>(record_size));
 	state.commands.push_back({record_offset, CommandBufferState::ReadFileCommand {
 	                                             file_id, destination, size, file_offset}});
 	if (!CommitCommandBufferRecord(command_buffer, &state, record_size)) {
@@ -1029,13 +1083,9 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 }
 
 static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_t id,
-                                    uint64_t data) {
-	std::array<uint8_t, KERNEL_EVENT_RECORD_SIZE> record {};
-	const uint32_t                                type = 2;
-	std::memcpy(&record[0x00], &type, sizeof(type));
-	std::memcpy(&record[0x08], &eq, sizeof(eq));
-	std::memcpy(&record[0x10], &id, sizeof(id));
-	std::memcpy(&record[0x18], &data, sizeof(data));
+                                    uint64_t data, bool mode) {
+    const auto record=EncodeAprEvent(eq,id,data,mode);
+    static_assert(sizeof(record)==KERNEL_EVENT_RECORD_SIZE);
 
 	std::scoped_lock      lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
@@ -1050,7 +1100,7 @@ static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_
 
 	const auto record_offset = state.write_offset;
 	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), record.data(),
-	            record.size());
+	            sizeof(record));
 	state.commands.push_back(
 	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}});
 	return CommitCommandBufferRecord(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE);
@@ -1122,6 +1172,29 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 	    static_cast<int64_t>(command.dmem_offset), AMM_PAGE_SIZE);
 }
 
+
+// Field layouts independently recovered from libkernel's AMM record constructors.
+// 0x2ef40: reserve/map-as-PRT; 0x2f700: allocate PA; 0x2fa80: unmap to PRT.
+static constexpr std::array<uint32_t,4> EncodePrtRecord(unsigned kind,uint64_t va,uint64_t size,
+                                                       uint32_t type,uint32_t prot) {
+    std::array<uint32_t,4> w{};
+    w[1]=uint32_t(va>>14);
+    const uint32_t hi=uint32_t(va>>46)&3;
+    if(kind==0) {
+        w[0]=0x8221;
+        w[2]=(uint32_t(size>>12)&0x1ffffffc)|hi;
+    } else if(kind==1) {
+        const uint32_t access=prot|((prot>>1)&0x141);
+        w[0]=0x326|((type&31)<<27)|((access&0x7fff)<<12);
+        w[2]=0x40000000|((uint32_t(size>>12)&0x1ffffffc)|hi);
+        w[3]=0x3fb;
+    } else if(kind==2) {
+        w[0]=0x228;
+        w[2]=(uint32_t(size>>9)&0xffffffe0)|hi;
+    }
+    return w;
+}
+
 static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::CommandData command,
                                 uint64_t record_size) {
 	std::scoped_lock      lock(g_command_buffer_mutex);
@@ -1137,6 +1210,17 @@ static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Com
 
 	auto* record_addr    = reinterpret_cast<void*>(state.buffer + state.write_offset);
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
+    if(const auto* m=std::get_if<CommandBufferState::AmmMapCommand>(&command)) {
+        unsigned kind=3;
+        if(m->kind==AmmCommandKind::MapPrt) kind=0;
+        if(m->kind==AmmCommandKind::AllocatePrt) kind=1;
+        if(m->kind==AmmCommandKind::UnmapToPrt) kind=2;
+        if(kind<3) {
+            if(record_size!=(kind==1?16u:12u)) return false;
+            const auto w=EncodePrtRecord(kind,m->va,m->size,m->type,m->prot);
+            std::memcpy(record_addr,w.data(),static_cast<size_t>(record_size));
+        }
+    }
 	state.commands.push_back({state.write_offset, std::move(command)});
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
@@ -1156,7 +1240,12 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 		uint64_t bytes_read = 0;
 		auto     result = ReadHostFileToGuest(host_path, command.file_offset, command.destination,
 		                                      command.size, &bytes_read);
-		static std::atomic<uint32_t> s_logged_dlc_reads {0};
+        static const bool trace_reads=[] {const char* v=std::getenv("KYTY_LOG_APR_READ");return v && v[0]=='1';}();
+        if(trace_reads) std::fprintf(stderr,"APR READ dst=0x%llx size=0x%llx offset=0x%llx got=0x%llx result=0x%x file=%s\n",
+            (unsigned long long)command.destination,(unsigned long long)command.size,
+            (unsigned long long)command.file_offset,(unsigned long long)bytes_read,(unsigned)result,
+            Common::PathToString(host_path).c_str());
+        static std::atomic<uint32_t> s_logged_dlc_reads {0};
 		if (host_path.filename() == "re_dlc_000.pak" && s_logged_dlc_reads.fetch_add(1) < 32) {
 			LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64
 			     ", read=0x%016" PRIx64 ", result=0x%08" PRIx32 "\n",
@@ -1184,8 +1273,16 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	} else if (const auto* payload =
 	               std::get_if<CommandBufferState::WriteAddressCommand>(&entry.data)) {
 		const auto& command = *payload;
+		uint64_t value=command.value;
+        if(command.source!=CommandBufferState::WriteAddressCommand::Source::Immediate) {
+            const auto index=static_cast<uint8_t>(command.value);
+            value=g_counters[index].load(std::memory_order_acquire);
+            if(command.source==CommandBufferState::WriteAddressCommand::Source::CounterPair)
+                value|=uint64_t(g_counters[index+1u].load(std::memory_order_acquire))<<32u;
+        }
+        if(!AprShared::IsValidGuestRange(command.address,8,true)) return LibKernel::KERNEL_ERROR_EFAULT;
 		std::atomic_ref(*reinterpret_cast<uint64_t*>(command.address))
-		    .store(command.value, std::memory_order_release);
+		    .store(value, std::memory_order_release);
 	} else if (const auto* command =
 	               std::get_if<CommandBufferState::WriteCounterCommand>(&entry.data)) {
 		g_counters[command->index].store(command->value, std::memory_order_release);
@@ -1512,6 +1609,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	                                      }),
 	                     state.commands.end());
 	const uint32_t id = out_submission_id != nullptr ? AprShared::AllocateSubmissionId() : 0;
+    if (!amm) std::fprintf(stderr,"APR SUBMIT buffer=0x%llx commands=%zu bytes=%llu priority=%u id=%u\n",(unsigned long long)command_buffer,state.commands.size(),(unsigned long long)end,priority,id);
 	if (out_submission_id != nullptr) {
 		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);
 	}
@@ -1522,7 +1620,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	return OK;
 }
 
-static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) {
+static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size, uint32_t first_word=0) {
 	std::scoped_lock      lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
 	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
@@ -1536,6 +1634,7 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 
 	std::memset(reinterpret_cast<void*>(state.buffer + state.write_offset), 0,
 	            static_cast<size_t>(record_size));
+    if(first_word && record_size>=4) std::memcpy(reinterpret_cast<void*>(state.buffer+state.write_offset),&first_word,4);
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 
@@ -1768,6 +1867,32 @@ static uint64_t KYTY_SYSV_ABI MeasureCommandSizeWriteKernelEventQueue(uint64_t, 
 	return KERNEL_EVENT_RECORD_SIZE;
 }
 
+static uint64_t KYTY_SYSV_ABI MeasureWaitAddress(uint64_t address,uint64_t value,uint8_t compare,uint8_t flush) {
+    if(!address || (address&0xffff000000000007ull) || compare>6 || flush>1)
+        return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return WaitAddressRecordSize(value);
+}
+static uint64_t KYTY_SYSV_ABI MeasureWaitCounter(uint8_t,uint8_t access,uint64_t value,uint8_t compare,uint8_t mask_op,uint64_t mask,uint8_t flush) {
+    if(access>7 || compare>6 || mask_op>1 || flush>1) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return WaitCounterRecordSize(access,value,mask_op,mask);
+}
+static uint64_t KYTY_SYSV_ABI MeasureWriteCounter(uint8_t index,uint8_t access,uint64_t value,uint8_t operation) {
+    if(index>=128 || access>7 || operation>4) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return WriteCounterRecordSize(access,value,operation);
+}
+static uint64_t KYTY_SYSV_ABI MeasureTimeAddress(volatile uint64_t* addr) {
+    if(!addr || (reinterpret_cast<uint64_t>(addr)&0xffff000000000007ull)) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return 8;
+}
+static uint64_t KYTY_SYSV_ABI MeasureCounterAddress(volatile uint64_t* addr,uint8_t index) {
+    if(!addr || (reinterpret_cast<uint64_t>(addr)&0xffff000000000007ull) || index>=128) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return CounterAddressRecordSize(index);
+}
+static uint64_t KYTY_SYSV_ABI MeasureCounterPairAddress(volatile uint64_t* addr,uint8_t index) {
+    if(index&1u) return uint32_t(LibKernel::KERNEL_ERROR_EINVAL);
+    return MeasureCounterAddress(addr,index);
+}
+
 static uint64_t KYTY_SYSV_ABI MeasureCommandSizeFixed32(uint64_t, uint64_t, uint64_t, uint64_t,
                                                         uint64_t, uint64_t) {
 	PRINT_NAME();
@@ -1996,8 +2121,7 @@ static int AppendNoOpCommand(void* command_buffer, uint64_t size) {
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteKernelEventQueue(void* command_buffer, uint64_t eq,
-                                                            uint64_t id, uint64_t data, uint64_t,
-                                                            uint64_t) {
+                                                            uint64_t id, uint64_t data, uint32_t mode) {
 	PRINT_NAME();
 
 	if (command_buffer == nullptr) {
@@ -2005,9 +2129,13 @@ static int KYTY_SYSV_ABI CommandBufferWriteKernelEventQueue(void* command_buffer
 	}
 
 	return AppendKernelEventRecord(reinterpret_cast<uint64_t>(command_buffer), eq,
-	                               static_cast<int32_t>(id), data)
+	                               static_cast<int32_t>(id), data, (mode&0xffu)!=0)
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EFAULT;
+}
+static int KYTY_SYSV_ABI CommandBufferWriteKernelEventQueueCompletion(void* command_buffer,uint64_t eq,
+                                                                    uint64_t id,uint64_t data) {
+    return CommandBufferWriteKernelEventQueue(command_buffer,eq,id,data,0);
 }
 
 static int KYTY_SYSV_ABI CommandBufferNop(void* command_buffer, uint32_t num_u32) {
@@ -2078,16 +2206,16 @@ static int KYTY_SYSV_ABI CommandBufferPopMarker(void* command_buffer) {
 
 static int KYTY_SYSV_ABI CommandBufferWaitOnAddress(void*              command_buffer,
                                                     volatile uint64_t* address, uint64_t value,
-                                                    uint8_t compare, uint8_t) {
+                                                    uint8_t compare, uint8_t flush) {
 	PRINT_NAME();
 	if (command_buffer == nullptr || address == nullptr ||
-	    (reinterpret_cast<uint64_t>(address) & 7) != 0 || compare > 6) {
+	    (reinterpret_cast<uint64_t>(address) & 0xffff000000000007ull) != 0 || compare > 6 || flush > 1) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {
 	                               reinterpret_cast<uint64_t>(address), value, compare, false},
-	                           0x20)
+	                           WaitAddressRecordSize(value))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -2103,7 +2231,7 @@ static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* command_buffer, uint8_
 	EXIT_NOT_IMPLEMENTED(access != 1 || mask_op != 0 || flush != 0 || value > UINT32_MAX);
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {index, value, compare, true},
-	                           0x20)
+	                           WaitCounterRecordSize(access,value,mask_op,0))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -2149,7 +2277,7 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* command_buffer, uint8_t
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WriteCounterCommand {
 	                               index, static_cast<uint32_t>(value)},
-	                           0x20)
+	                           WriteCounterRecordSize(access,value,operation))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -2178,49 +2306,43 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buf
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void*              command_buffer,
-                                                                  volatile uint64_t* address,
-                                                                  uint32_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void* command_buffer, volatile uint64_t* address, uint32_t mode) {
+    PRINT_NAME();
+    if(mode>1) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendWriteAddressCommand(command_buffer,address,uint64_t{0},8);
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounterOnCompletion(
-    void* command_buffer, volatile uint64_t* address) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounterOnCompletion(void* command_buffer, volatile uint64_t* address) {
+    PRINT_NAME();
+    return AppendWriteAddressCommand(command_buffer,address,uint64_t{0},8);
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounter(void*              command_buffer,
-                                                              volatile uint64_t* address, uint8_t,
-                                                              uint32_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounter(void* command_buffer, volatile uint64_t* address, uint8_t index, uint32_t mode) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128 || mode>1) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::Counter},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterOnCompletion(
-    void* command_buffer, volatile uint64_t* address, uint8_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterOnCompletion(void* command_buffer, volatile uint64_t* address, uint8_t index) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::Counter},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPair(void*              command_buffer,
-                                                                  volatile uint64_t* address,
-                                                                  uint8_t, uint32_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPair(void* command_buffer, volatile uint64_t* address, uint8_t index, uint32_t mode) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128 || (index&1u) || mode>1) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::CounterPair},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPairOnCompletion(
-    void* command_buffer, volatile uint64_t* address, uint8_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0}, 0x20);
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPairOnCompletion(void* command_buffer, volatile uint64_t* address, uint8_t index) {
+    PRINT_NAME();
+    if(!command_buffer || !address || (reinterpret_cast<uint64_t>(address)&0xffff000000000007ull) || index>=128 || (index&1u)) return LibKernel::KERNEL_ERROR_EINVAL;
+    return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
+        CommandBufferState::WriteAddressCommand{reinterpret_cast<uint64_t>(address),index,CommandBufferState::WriteAddressCommand::Source::CounterPair},CounterAddressRecordSize(index)) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferReadFileGather(void*    command_buffer, uint64_t, uint64_t,
@@ -2311,7 +2433,7 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
 	}
 
 	const auto command_buffer_addr = reinterpret_cast<uint64_t>(command_buffer);
-	if (AppendNoOpCommand(command_buffer, RESET_GATHER_SCATTER_SIZE) != OK) {
+	if (!AdvanceCommandBuffer(command_buffer_addr, RESET_GATHER_SCATTER_SIZE,0x2fu)) {
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
 
@@ -2328,39 +2450,28 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferMapBegin(void* command_buffer, uint64_t va, uint64_t size,
-                                                  int32_t, int32_t) {
-	PRINT_NAME();
-
-	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size)) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	if (AppendNoOpCommand(command_buffer, APR_MAP_BEGIN_RECORD_SIZE) != OK) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer), APR_TYPE_MAP_ACTIVE,
-	                             0);
-	return OK;
+                                                  int32_t type, int32_t prot) {
+    if (!command_buffer || !ValidateAmmMapArgs(va,size)) return LibKernel::KERNEL_ERROR_EINVAL;
+    CommandBufferState::AmmMapCommand command {};
+    command.kind=AmmCommandKind::MapAuto; command.va=va; command.size=size; command.type=type; command.prot=prot;
+    if (!AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),command,APR_MAP_BEGIN_RECORD_SIZE))
+        return LibKernel::KERNEL_ERROR_EFAULT;
+    UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer),APR_TYPE_MAP_ACTIVE,0);
+    std::fprintf(stderr,"APR MAP auto va=0x%llx size=0x%llx type=%d prot=0x%x\n",(unsigned long long)va,(unsigned long long)size,type,prot);
+    return OK;
 }
-
 static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, uint64_t va,
                                                         uint64_t dmem_offset, uint64_t size,
-                                                        int32_t, int32_t) {
-	PRINT_NAME();
-
-	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size) ||
-	    (dmem_offset & (AMM_PAGE_SIZE - 1u)) != 0) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	if (AppendNoOpCommand(command_buffer, APR_MAP_DIRECT_BEGIN_SIZE) != OK) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer), APR_TYPE_MAP_ACTIVE,
-	                             0);
-	return OK;
+                                                        int32_t type, int32_t prot) {
+    if (!command_buffer || !ValidateAmmMapArgs(va,size) || (dmem_offset & (AMM_PAGE_SIZE-1)))
+        return LibKernel::KERNEL_ERROR_EINVAL;
+    CommandBufferState::AmmMapCommand command {};
+    command.kind=AmmCommandKind::MapDirect; command.va=va; command.size=size; command.type=type; command.prot=prot; command.dmem_offset=dmem_offset;
+    if (!AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),command,APR_MAP_DIRECT_BEGIN_SIZE))
+        return LibKernel::KERNEL_ERROR_EFAULT;
+    UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer),APR_TYPE_MAP_ACTIVE,0);
+    std::fprintf(stderr,"APR MAP direct va=0x%llx size=0x%llx physical=0x%llx type=%d prot=0x%x\n",(unsigned long long)va,(unsigned long long)size,(unsigned long long)dmem_offset,type,prot);
+    return OK;
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferMapEnd(void* command_buffer) {
@@ -2675,17 +2786,17 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("sSAUCCU1dv4", Ampr::MeasureCommandSizeWriteKernelEventQueue);
 	LIB_FUNC("Zi3dBUjgyXI", Ampr::MeasureCommandSizeWriteKernelEventQueue);
 	LIB_FUNC("C+IEj+BsAFM", Ampr::MeasureCommandSizeWriteAddress);
-	LIB_FUNC("x7SQEXfeovg", Ampr::MeasureCommandSizeWriteAddressFromTimeCounterOnCompletion);
-	LIB_FUNC("32AcaTaBPSY", Ampr::MeasureCommandSizeWriteAddressFromCounterOnCompletion);
-	LIB_FUNC("vxC58+DRk-U", Ampr::MeasureCommandSizeWriteAddressFromCounterPairOnCompletion);
+	LIB_FUNC("x7SQEXfeovg", Ampr::MeasureTimeAddress);
+	LIB_FUNC("32AcaTaBPSY", Ampr::MeasureCounterAddress);
+	LIB_FUNC("vxC58+DRk-U", Ampr::MeasureCounterPairAddress);
 	LIB_FUNC("4muPEJ-x5N8", Ampr::MeasureCommandSizeWriteCounterOnCompletion);
-	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("ClnsFLLLcss", Ampr::MeasureCommandSizeFixed32);
+	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureWaitAddress);
+	LIB_FUNC("ClnsFLLLcss", Ampr::MeasureWaitCounter);
 	LIB_FUNC("4fgtGfXDrFc", Ampr::MeasureCommandSizeWriteAddress);
-	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("JYd9g9L+TmE", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("2Hw8gjMdwSY", Ampr::MeasureCommandSizeFixed32);
-	LIB_FUNC("I-Qm+MEso5c", Ampr::MeasureCommandSizeFixed32);
+	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureTimeAddress);
+	LIB_FUNC("JYd9g9L+TmE", Ampr::MeasureCounterAddress);
+	LIB_FUNC("2Hw8gjMdwSY", Ampr::MeasureCounterPairAddress);
+	LIB_FUNC("I-Qm+MEso5c", Ampr::MeasureWriteCounter);
 	LIB_FUNC("6hbai6KIXkk", Ampr::MeasureAmmCommandSizeMap);
 	LIB_FUNC("m+fYyX8oFqw", Ampr::MeasureAmmCommandSizeMapWithGpuMaskId);
 	LIB_FUNC("ZFDZoN9IbVU", Ampr::MeasureAmmCommandSizeMapDirect);
@@ -2708,7 +2819,7 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("tZDDEo2tE5k", Ampr::CommandBufferGetSize);
 	LIB_FUNC("GnxKOHEawhk", Ampr::CommandBufferGetCurrentOffset);
 	LIB_FUNC("H896Pt-yB4I", Ampr::CommandBufferWriteKernelEventQueue);
-	LIB_FUNC("o67gODLFpls", Ampr::CommandBufferWriteKernelEventQueue);
+	LIB_FUNC("o67gODLFpls", Ampr::CommandBufferWriteKernelEventQueueCompletion);
 	LIB_FUNC("mQ16-QdKv7k", Ampr::AprCommandBufferReadFile);
 	LIB_FUNC("mZSbNJVJpV8", Ampr::AprCommandBufferReadFileGather);
 	LIB_FUNC("Jg-AgkdJHkk", Ampr::AprCommandBufferReadFileScatter);
