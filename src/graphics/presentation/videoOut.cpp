@@ -2544,6 +2544,18 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 		return VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
 
+	// KYTY_FLIP_RATE=0|1|2 overrides the title's rate (0: a flip at every vblank, 1: every second, 2: every third).
+	// A title that caps itself at 30 fps (rate 1) on a host with room for more then flips up to the vblank frequency;
+	// a title whose own timing follows its frame rate may then run fast.
+	static const int forced = [] {
+		const char* v = std::getenv("KYTY_FLIP_RATE");
+		return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : -1;
+	}();
+	if (forced >= 0 && forced != rate) {
+		LOGF("\trate %d from the title, %d by KYTY_FLIP_RATE\n", rate, forced);
+		rate = forced;
+	}
+
 	Common::LockGuard lock(ctx->mutex);
 	ctx->flip_rate = rate;
 	if (LogFlips()) {
