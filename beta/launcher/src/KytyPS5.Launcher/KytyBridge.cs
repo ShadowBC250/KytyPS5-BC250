@@ -178,8 +178,10 @@ internal static class KytyBridge
     // Read-only compatibility import. The user's Qt profiles and saves are NEVER rewritten.
     private static void ImportExistingKytyPreferences(Dictionary<string, string> output, string? gamePath)
     {
-        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".config", "Kyty", "Kyty.ini");
+        var config = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (string.IsNullOrWhiteSpace(config))
+            config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config");
+        var file = Path.Combine(config, "Kyty", "Kyty.ini");
         if (!File.Exists(file)) return;
         var global = new Dictionary<string, string>();
         var games = new Dictionary<string, Dictionary<string, string>>();

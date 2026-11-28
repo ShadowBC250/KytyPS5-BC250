@@ -1,6 +1,6 @@
 # KytyPS5-Native BC-250 — plug-and-play beta
 
-A ready-to-play package of [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) for the
+A ready-to-play package of this community **GitHub fork of [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)** (not a separate emulator, not an official Sony project) for the
 **AMD BC-250** on **SteamOS** and **CachyOS** (Bazzite and other Arch/Fedora systems are supported by the setup but
 less tested). Download one file, prepare your system once, add **your own games**, and play. Every fix, per-game
 setting, cheat list and upscaler this fork uses is already inside the package.
@@ -21,6 +21,8 @@ The only things you provide:
 [Troubleshooting](#troubleshooting) · [Credits](#credits-and-licenses)
 
 ## Downloads
+
+**Beta 11 targets CachyOS on AMD BC-250.** The new GTA VI backend was built with CachyOS glibc 2.44 and tested on the patched CachyOS BC-250 kernel and RADV driver. SteamOS users can still download Beta 10 from the releases page.
 
 From [Releases](https://github.com/dmorazasanchez/KytyPS5-Native-beta/releases), pick **one** of the first three:
 
@@ -155,8 +157,9 @@ cd KytyPS5-BC250-*-PS5-Minimal-Mode
 ./install.sh             # installs (asks for your password)
 ```
 
-On compatible Labwc and Mesa versions, **HDR10 when available** in the game's Screen & video settings controls HDR for the session.
-The dashboard runs in SDR. The PS-button Control centre includes **Shut down**.
+On an HDR-capable display, the session can follow **Game settings → Screen & video → HDR10 when available**.
+This requires Labwc 0.20 or later with its Vulkan renderer and the host's Wayland HDR support.
+The installer’s bundled Labwc runs in SDR. The PS-button Control centre also has **Shut down**.
 
 The installer detects the system and uses the matching setup:
 
@@ -230,9 +233,15 @@ So for the best results play in **PS5 Minimal Mode** (or Steam Game Mode), not i
 With the stock amdgpu, frame generation can still stay paused in the heaviest scenes; the
 [patched amdgpu](#required-patched-amdgpu-all-compute-units) gives it the extra room.
 
+### GTA VI on CachyOS
+
+**Helix Performance + FSR 3 frame generation is the best-performing GTA VI preset on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
+
+KytyPS5 automatically applies the tested profile for **PPSA38500 01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
+
 ## Tested games
 
-I tested these four games on my AMD BC-250. The figures below are the frame rates I saw during play. Where I enabled frame generation, the 60 FPS figure includes generated frames.
+The figures below are from play on AMD BC-250. With frame generation enabled, displayed FPS includes interpolated frames.
 
 | Game | My gameplay results |
 | --- | --- |
@@ -252,6 +261,7 @@ version-specific fixes only to the exact versions listed.
 | **Demon's Souls** (Deluxe Edition) | PPSA01341 | 01.007.000 | Scream assertion recovery on | Tested on CachyOS. Recovery skips the in-game "Scream" assertion that otherwise stops the game; turn it off in the game's settings if you do not need it. The optional HDR-pass skip only applies to 01.004.000 / 01.007.000. Cheats available. |
 | **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | HLX FSR 4, Performance preset, FSR 3 frame generation | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
 | **Marvel's Wolverine** | PPSA03671 | 01.001.005 | HLX FSR 4, Balanced preset, FSR 3 frame generation | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
+| **Grand Theft Auto VI** | PPSA38500 | 01.002.001 | HLX FSR 4, Performance preset, 4K output, FSR 3 frame generation, FIFO | Tested on CachyOS. Performance held about 30 rendered FPS and 60 displayed FPS in the gameplay test. Balanced and Quality can slow down with frame generation enabled. |
 
 **Cheats:** *game → Settings → Cheats* lists the included cheats for Ghost of Yōtei 02.002.000 (infinite health,
 one-hit kill, max resources, uncapped FPS) and Demon's Souls 01.007.000 (infinite health, infinite stamina, 9,999,999
@@ -289,8 +299,8 @@ Start with `--doctor`: every warning names its fix.
 | --- | --- |
 | Black screen or endless loading, Ghost of Yōtei log shows `refused, unknown packet op 0x22` | The amdgpu options are not active. `--prepare-system`, reboot, `--prepare-system --status`. |
 | Large game stops while loading | GTT below 14 GiB: same fix. |
-| `Compute units >= 36` or `Patched BC-250 amdgpu` FAIL in `--doctor` | Install the [patched amdgpu](#required-patched-amdgpu-all-compute-units), run `--prepare-system`, reboot. |
 | `GPU helper socket` FAIL in `--doctor` | `--prepare-system` (it installs the helper), or `systemctl status kyty-lodhw.service`. |
+| `Compute units >= 36` or `Patched BC-250 amdgpu` FAIL in `--doctor` | Install the [patched amdgpu](#required-patched-amdgpu-all-compute-units), run `--prepare-system`, reboot. |
 | Frame generation never turns on | Not enough free RAM. Play in PS5 Minimal Mode, close other apps, use the Quality preset (not Dynamic), and check `--doctor` for the patched amdgpu. |
 | HLX upscaling "stopped" | The system ran out of memory; same as above. Select the upscaler again to retry. |
 | Upscaling costs more ms than expected | No GPU governor; the GPU stays near 1500 MHz. |
@@ -311,7 +321,7 @@ save files.
 >   native BC-250 emulator, its GPU work and the amdgpu patch belong to Superkeka and the upstream contributors.
 > - **[KytyPS5](https://github.com/KytyPS5/KytyPS5)** is the original emulator it descends from.
 > - **[Lonewolf — HelixSR](https://github.com/lonewolf0622/HelixSR)** created HelixSR (HLX FSR 4 and HLX DLSS). This
->   package redistributes the complete, unmodified official HelixSR 3.2.0 release free of charge, as its license
+>   package redistributes the complete, unmodified official HelixSR 3.4.1 release free of charge, as its license
 >   allows; this fork does not claim authorship of it.
 > - **[Eugenio Segala — MAKO](https://github.com/eugeniosegala/MAKO)**: MAKO Renderer 4.6.0 (GPL-3.0-or-later),
 >   bundled unmodified for Lossless Scaling frame generation. It contains no Lossless Scaling.
@@ -322,3 +332,6 @@ emulator is GPL-2.0 ([LICENSE](LICENSE)); [Kyty MIT notice](LICENSES/Kyty-MIT.tx
 in the package's `licenses/` folder ([THIRD-PARTY](beta/packaging/THIRD-PARTY.md), [source notes](beta/SOURCE.md)).
 Not included: games, firmware, Lossless Scaling, NVIDIA's DLSS (HLX DLSS is built from it on your PC), and NVIDIA NGX
 SDK headers (needed only to rebuild the HLX helper).
+
+<details>
+<summary>Original upstream README and build instructions</summary>

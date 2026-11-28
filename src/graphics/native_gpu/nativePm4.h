@@ -220,6 +220,9 @@ struct Pm4TranslateStats {
 	uint32_t clear_state       = 0; // IT_CLEAR_STATE
 	uint32_t context_checks    = 0; // libSceAgc's COND_EXEC + RELEASE_MEM around a context push/pop, left out
 	uint32_t cond_execs        = 0; // a title's COND_EXEC passed on with its count recomputed (SetCondExec)
+	uint32_t cond_state_ranges = 0; // of those, ranges that write registers (the GPU decides; see SetCondState)
+	uint32_t cond_state_regs   = 0; // context registers such ranges left to the GPU (RegWriter::Gpu)
+	uint32_t cond_state_unloadable = 0; // of those, registers a LOAD from S does not restore (set from the copy)
 	uint32_t uconfig_skipped   = 0; // non-whitelisted UCONFIG writes dropped for board safety
 	uint32_t preamble_cx       = 0; // context registers emitted in the IB preamble
 	uint32_t preamble_sh       = 0; // SH registers emitted in the IB preamble
@@ -1208,6 +1211,14 @@ public:
 	// refuses it there), its EXEC_COUNT recomputed over the translated dwords; libSceAgc's two context-check forms are
 	// taken either way.
 	void SetCondExec(bool on) { m_cond_exec = on; }
+	// Register writes inside a title's COND_EXEC range on the gfx ring (KYTY_NATIVE_GPU_COND_STATE=0 refuses them, as
+	// before). libSceAgc's own cond_exec puts the flag in the command buffer and lets a shader write it (SDK 11 psfx
+	// sample), so the CPU cannot know the branch when it translates: the range goes to the GPU as written (count
+	// recomputed) and the GPU takes or skips it. The copy follows the taken branch; every context register the range
+	// wrote or changed is then RegWriter::Gpu (the GPU may hold another value), so nothing is skipped as unchanged on it
+	// and a preamble or pop LOADs it from S, which holds what the GPU really ran. Only with CP shadowing in load mode,
+	// where S is the GPU's own record: elsewhere such a range still refuses the buffer.
+	void SetCondState(bool on) { m_cond_state = on; }
 	// DRAW_INDEX_MULTI_INST, 0x3A (KYTY_NATIVE_GPU_MULTI_INST), libSceAgc's AgcDcbDrawIndexMultiInstanced: NUM_INSTANCES
 	// with the packet's count and the packet as written with NOT_EOP set, which the stock CP then runs as the PS5's does.
 	// Off: NUM_INSTANCES and one DRAW_INDEX_2, without the object ids.
@@ -1408,6 +1419,9 @@ private:
 	RegFile                      m_cx_defaults; // what a context clear restores (the seeded defaults)
 	RegFile                      m_saved_cx;    // context pushed by an Agc context-state push
 	bool                         m_cx_pushed = false;
+	// A push a title's COND_EXEC range left open: pushed only where the CP ran that range, so where its flag was set
+	// (the translator's push_cond, 0 when the push state is the same either way).
+	uint64_t                     m_push_cond = 0;
 	RegFile                      m_sh; // SH registers (SET_SH_REG space)
 	std::optional<uint32_t>       m_active_compute_queue;
 	std::map<uint32_t, RegFile>   m_compute_shadows;
@@ -1465,6 +1479,7 @@ private:
 	bool                         m_atomic_ops    = false;
 	MemSemaphore                 m_mem_semaphore = MemSemaphore::Refuse;
 	bool                         m_cond_exec     = false;
+	bool                         m_cond_state    = true; // SetCondState
 	bool                         m_multi_inst    = false;
 	std::set<uint64_t>           m_inspect; // KYTY_NATIVE_GPU_INSPECT_PS: pixel or compute shaders
 	bool                         m_compact_refs = false;

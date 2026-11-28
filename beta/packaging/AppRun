@@ -95,11 +95,11 @@ HELP
         shift
         # HelixSR's own setup builds HLX DLSS's network on this PC from NVIDIA's DLSS DLL (it asks before
         # downloading it). Its files must not be shared, so they are made here and never shipped.
-        release="$KYTYPS5_DATA_ROOT/upscalers/helixsr-release/HelixSR-3.2.0"
+        release="$KYTYPS5_DATA_ROOT/upscalers/helixsr-release/HelixSR-3.4.1"
         if [[ ! -x "$release/helixsr-setup.sh" ]]; then
             mkdir -p "$KYTYPS5_DATA_ROOT/upscalers/helixsr-release"
             "$bundle_root/bin/python3" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
-                "$bundle_root/upscalers/HelixSR-3.2.0.zip" "$KYTYPS5_DATA_ROOT/upscalers/helixsr-release"
+                "$bundle_root/upscalers/HelixSR-3.4.1.zip" "$KYTYPS5_DATA_ROOT/upscalers/helixsr-release"
             chmod +x "$release/helixsr-setup.sh" "$release/helixsr-uninstall.sh"
             find "$release/setup" -type f \( -name '*.sh' -o -name 'launch_synth' \) -exec chmod +x {} +
         fi

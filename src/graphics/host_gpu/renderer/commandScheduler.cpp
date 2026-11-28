@@ -8,10 +8,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <unordered_map>
 
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+// Separate metadata to retain the class and queued-operation ABI in the incremental build.
+// Access under the scheduler's operation mutex, then the registry mutex. Count includes
+// queued and running presentation callbacks until their final action finishes.
+static std::mutex g_presentation_counts_mutex;
+static std::unordered_map<const CommandScheduler*, size_t> g_presentation_counts;
+
+static void AddPresentation(const CommandScheduler* scheduler) {
+    std::lock_guard lock(g_presentation_counts_mutex);
+    ++g_presentation_counts[scheduler];
+}
+static void RemovePresentation(const CommandScheduler* scheduler) {
+    std::lock_guard lock(g_presentation_counts_mutex);
+    auto it=g_presentation_counts.find(scheduler);
+    EXIT_IF(it==g_presentation_counts.end() || it->second==0);
+    if(--it->second==0) g_presentation_counts.erase(it);
+}
+static size_t CountPresentation(const CommandScheduler* scheduler) {
+    std::lock_guard lock(g_presentation_counts_mutex);
+    auto it=g_presentation_counts.find(scheduler);
+    return it==g_presentation_counts.end()?0:it->second;
+}
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -214,11 +237,25 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 	QueueOperation(std::move(operation), true);
 }
 
-void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
+void CommandScheduler::DeferPresentationCompletion(Common::UniqueFunction<void>&& operation) {
+    QueueOperation(std::move(operation),true,true);
+}
+
+void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority, bool presentation) {
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
+        if (presentation) {
+            EXIT_IF(!priority);
+            AddPresentation(this);
+            operation = [this, callback=std::move(operation)]() mutable {
+                callback();
+                // Remove before the active tick is cleared. A concurrent reader may
+                // conservatively see this completed callback as memory-affecting.
+                RemovePresentation(this);
+            };
+        }
 		auto& queue = priority ? m_priority_operations : m_pending_operations;
 		queue.push({std::move(operation), CurrentTick()});
 		m_deferred_tick = CurrentTick();
@@ -234,6 +271,15 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	}
 	lock.unlock();
 	operation();
+}
+
+bool CommandScheduler::HasPendingMemoryPriorityOperations() {
+    std::lock_guard lock(m_operation_mutex);
+    const size_t total=m_priority_operations.size()+(m_priority_active_tick!=0);
+    const size_t presentation=CountPresentation(this);
+    // Any unknown/memory completion retains the original full drain. A count
+    // mismatch is conservative too.
+    return total!=presentation;
 }
 
 bool CommandScheduler::HasPendingPriorityOperations() {

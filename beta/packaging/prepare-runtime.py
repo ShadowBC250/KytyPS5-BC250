@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Create only beta-owned writable state; rebind exact-SHA manual profiles on this host."""
-import hashlib, json, os, re, shutil, sys, zipfile
+import fcntl, hashlib, json, os, re, shutil, sys, tempfile, zipfile
 from pathlib import Path
 
 bundle = Path(os.environ['KYTYPS5_BUNDLE_ROOT'])
@@ -48,32 +48,64 @@ def initialize():
         print(f'KytyPS5: could not prepare HLX FSR 4 ({error}); games use their own upscaler until it is fixed.', file=sys.stderr)
 
 
-HELIX_ZIP = 'upscalers/HelixSR-3.2.0.zip'
-HELIX_MEMBERS = {'HelixSR-3.2.0/HLX-FSR4/amd_fidelityfx_upscaler_dx12.dll': 'dlls/hlx/amd_fidelityfx_upscaler_dx12.dll',
-                 'HelixSR-3.2.0/HLX-FSR4/HLX-FSR4-built.txt': 'dlls/hlx/HLX-FSR4-built.txt',
-                 'HelixSR-3.2.0/LICENSE': 'HelixSR-LICENSE', 'HelixSR-3.2.0/SOURCE.md': 'HelixSR-SOURCE.md',
-                 'HelixSR-3.2.0/THIRD_PARTY_NOTICES.md': 'HelixSR-THIRD_PARTY_NOTICES.md'}
+HELIX_RELEASE = 'HelixSR-3.4.1'
+HELIX_MEMBERS = {'HLX-FSR4/amd_fidelityfx_upscaler_dx12.dll': 'dlls/hlx/amd_fidelityfx_upscaler_dx12.dll',
+                 'HLX-FSR4/HLX-FSR4-built.txt': 'dlls/hlx/HLX-FSR4-built.txt',
+                 'LICENSE': 'HelixSR-LICENSE', 'SOURCE.md': 'HelixSR-SOURCE.md',
+                 'THIRD_PARTY_NOTICES.md': 'HelixSR-THIRD_PARTY_NOTICES.md'}
 
 
 def install_hlx_fsr4():
-    """HLX FSR 4 ships built in the official, unmodified HelixSR 3.2.0 release bundled with this package (its
-    license allows redistributing the complete official release). Copy its DLL out once per release."""
-    archive = bundle / HELIX_ZIP
+    """Install the ready-to-use FSR 4 DLL from the complete bundled HelixSR release."""
+    archive = bundle / 'upscalers' / (HELIX_RELEASE + '.zip')
     if not archive.is_file(): return
     up = data / 'upscalers'
     stamp = up / 'dlls/hlx/.from-bundled-release'
-    tag = str(archive.stat().st_size)
+    tag = HELIX_RELEASE
     dll = up / 'dlls/hlx/amd_fidelityfx_upscaler_dx12.dll'
-    if dll.is_file() and not stamp.is_file(): return          # imported by the user: keep theirs
-    if dll.is_file() and stamp.read_text().strip() == tag: return
-    with zipfile.ZipFile(archive) as z:
-        for member, dest in HELIX_MEMBERS.items():
-            target = up / dest
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(target.name + '.tmp')
-            with z.open(member) as src, tmp.open('wb') as out: shutil.copyfileobj(src, out)
-            tmp.replace(target)
-    stamp.write_text(tag + '\n')
+    with (up / '.install-hlx.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if dll.is_file() and not stamp.is_file(): return  # Keep a user import.
+        if dll.is_file() and stamp.read_text().strip() == tag: return
+        with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory(dir=up) as tmp:
+            for member, dest in HELIX_MEMBERS.items():
+                staged = Path(tmp) / Path(dest).name
+                with z.open(f'{HELIX_RELEASE}/{member}') as src, staged.open('wb') as out:
+                    shutil.copyfileobj(src, out)
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            for dest in HELIX_MEMBERS.values():
+                target = up / dest
+                (Path(tmp) / target.name).replace(target)
+            stamp.write_text(tag + '\n')
+
+
+def gta_profile(scan):
+    """Bind the pre-calibrated GTA VI profile to the scanned executable."""
+    profiles = bundle / 'upscalers' / 'title-profiles'
+    name = 'PPSA38500-01.002.001-4a8b2d1dc72d'
+    try:
+        scan = Path(scan)
+        actual = json.loads(scan.read_text())['game']
+        template = profiles / (name + '.json')
+        expected = json.loads(template.read_text())['game']
+        if any(actual[key] != expected[key] for key in ('title_id', 'version', 'sha256')):
+            return
+        dest = scan.parent / (name + '.tested.json')
+        for source, target in ((profiles / (name + '.calibration.json'), dest.with_suffix('.calibration.json')),
+                               (template, dest)):
+            if target.is_file():
+                continue
+            with tempfile.TemporaryDirectory(dir=scan.parent) as tmp:
+                staged = Path(tmp) / target.name
+                shutil.copyfile(source, staged)
+                try:
+                    target.hardlink_to(staged)
+                except FileExistsError:
+                    pass
+        if dest.is_file():
+            print(dest)
+    except (OSError, ValueError, KeyError, TypeError):
+        return
 
 
 def steam_libraries():
@@ -225,7 +257,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--init']: initialize()
     elif len(sys.argv) == 3 and sys.argv[1] == '--astro': astro(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == '--title': title(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == '--gta-profile': gta_profile(sys.argv[2])
     elif sys.argv[1:] == ['--mako-config']: mako_config()
     elif sys.argv[1:] == ['--lossless']: print(lossless_dll() or '')
     elif len(sys.argv) == 3 and sys.argv[1] == '--setup-lossless': setup_lossless(sys.argv[2])
-    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --mako-config | --lossless | --setup-lossless DLL')
+    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL')

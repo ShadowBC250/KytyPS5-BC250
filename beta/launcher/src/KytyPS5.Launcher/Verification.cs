@@ -10,12 +10,14 @@ internal static class Verification
         var previous = Environment.GetEnvironmentVariable("KYTYPS5_PROFILE_ROOT");
         var previousConfig = Environment.GetEnvironmentVariable("KYTYPS5_CONFIG_ROOT");
         var previousBundle = Environment.GetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT");
+        var previousXdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
         Directory.CreateDirectory(root);
         // The generic checks run without the package's per-title defaults; a dedicated check covers them below.
         var testBundle = Path.Combine(root, "bundle");
         Environment.SetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT", testBundle);
         Environment.SetEnvironmentVariable("KYTYPS5_PROFILE_ROOT", root);
         Environment.SetEnvironmentVariable("KYTYPS5_CONFIG_ROOT", Path.Combine(root, "config"));
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", Path.Combine(root, "legacy-config"));
         var passed = 0;
         void Check(bool condition, string name)
         {
@@ -169,6 +171,7 @@ internal static class Verification
             Environment.SetEnvironmentVariable("KYTYPS5_PROFILE_ROOT", previous);
             Environment.SetEnvironmentVariable("KYTYPS5_CONFIG_ROOT", previousConfig);
             Environment.SetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT", previousBundle);
+            Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", previousXdg);
             Directory.Delete(root, true);
         }
     }

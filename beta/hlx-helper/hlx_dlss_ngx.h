@@ -177,7 +177,8 @@ struct HlxDlss {
 
 	// One frame. `tex`: color, depth, motion, reactive, composition, output (the shared textures).
 	int Evaluate(ID3D12GraphicsCommandList* list, ID3D12Resource* const* tex, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
-	             const float jitter[2], const float mv_scale[2], float pre_exposure, float frame_ms, bool reset, uint32_t ffx_flags) {
+	             const float jitter[2], const float mv_scale[2], float pre_exposure, float frame_ms, bool reset, uint32_t ffx_flags,
+	             float sharpness = 0.0f) {
 		const int c = Ensure(list, rw, rh, ow, oh, ffx_flags);
 		if (c != NVSDK_NGX_Result_Success) return c;
 		auto& p = params;
@@ -200,7 +201,7 @@ struct HlxDlss {
 		p.Num(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 0, pre_exposure > 0 ? pre_exposure : 1.0f, 2);
 		p.Num(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1, 1.0, 2);
 		p.Num(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, 0, frame_ms, 2);
-		p.Num(NVSDK_NGX_Parameter_Sharpness, 0, 0.0, 2);
+		p.Num(NVSDK_NGX_Parameter_Sharpness, 0, sharpness, 2);
 		p.Num("FSR.frameTimeDelta", 0, frame_ms, 2);
 		p.Num("FSR.cameraNear", 0, 1e30, 2); // not in the verified contract (as for HLX FSR 4)
 		p.Num("FSR.cameraFar", 0, 0.1, 2);

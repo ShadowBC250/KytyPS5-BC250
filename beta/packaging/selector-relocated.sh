@@ -213,7 +213,8 @@ if [[ "$up_build" == "1" && "$mode" == upstream && -f "$astro_root/astro-manual.
         export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_LOD_STATS_MODE=banks
     fi
 fi
-if [[ "$astro_manual" == "0" && "$up_build" == "1" && "$mode" == "upstream" && -x "$auto_binary" && -f "$scanner" ]]; then
+if [[ "$astro_manual" == "0" && "$mode" == "upstream" && -x "$auto_binary" && -f "$scanner" &&
+      ( "$up_build" == 1 || "$content_title" == PPSA38500 ) ]]; then
     game_arg= prev=
     for a in "$@"; do
         if [[ "$prev" == "--game" ]]; then game_arg="$a"; fi
@@ -249,6 +250,39 @@ fi
 # when this copy's executable is that one (same SHA-256 as the scan's); a copy into the profile folder keeps the
 # calibration the emulator caches next to it. The render presets fix the render size; Dynamic keeps the game's own.
 title_profiles="$bundle_root/upscalers/title-profiles"
+gta_binary="$bundle_root/emulator/kyty_emulator_gta_vi"
+gta_profile=
+if [[ "$mode" == upstream && "$content_title" == PPSA38500 && -x "$gta_binary" && -f "$up_profile" ]]; then
+    gta_profile="$(python3 -I "$bundle_root/prepare-runtime.py" --gta-profile "$up_profile")" || gta_profile=
+    if [[ -n "$gta_profile" ]] && ! "$gta_binary" --help >/dev/null 2>&1; then
+        echo '[Kyty launcher] This host cannot run the CachyOS GTA VI backend. Using the standard backend.' >&2
+        gta_profile=
+    fi
+    if [[ -n "$gta_profile" ]]; then
+        up_profile="$gta_profile" up_state=available up_fg_state=available up_adapter=taa_static_v1
+        up_output=
+        case "$up_preset" in
+            performance|balanced|quality) ;;
+            *) up_preset=quality ;;
+        esac
+        if [[ "$up_kind" != game ]]; then
+            export KYTY_RENDER_PRESET_PATCH="$title_profiles/PPSA38500-render-$up_preset.json"
+        fi
+        # These are the native mapping and streaming settings used in the CachyOS gameplay tests.
+        export KYTY_NATIVE_GPU_VA_EXPLICIT=1 KYTY_NATIVE_GPU_VA_DEFER=0 KYTY_NATIVE_GPU_PRESPLIT_EXACT=1
+        export KYTY_APR_HOST_ARCHIVE=1 KYTY_APR_ARCHIVE_CACHE=1 KYTY_APR_LOOKAHEAD=4
+        export KYTY_AMM_SKIP_RESERVED_UNMAP=1 KYTY_AMM_RENDERER_BATCH=1 KYTY_AMM_SKIP_PRESENT_DRAIN=1
+        export KYTY_NATIVE_GPU_STREAM_VM_RENEW=1 KYTY_NATIVE_GPU_VM_COMPLETION=0 KYTY_NATIVE_GPU_VM_UNLOCKED_WAIT=0
+        export KYTY_NATIVE_GPU_SHADER_SCAN=0
+        export KYTY_SAVEDATA_TRANSACTIONS=1
+        if [[ "$up_kind" != game && "$fg_mode" == off && ( "$up_fg" == auto || "$up_fg" == fsr3 || "$up_fg" == fsr3_dynamic ) ]]; then
+            up_fg=fsr3
+            export KYTY_FRAMEGEN_WORKING_HEIGHT=1440
+        else
+            up_fg=off
+        fi
+    fi
+fi
 if [[ "$astro_manual" == "0" && "$up_build" == "1" && "$mode" == upstream && "$content_title" == PPSA03671 &&
       -n "$up_profile" && -f "$up_profile" ]]; then
     tested="$(python3 -I - "$up_profile" "$title_profiles" <<'PY'
@@ -322,7 +356,8 @@ PY
 fi
 if [[ "$up_state" == "available" ]]; then
     selected="$auto_binary"
-    if [[ "$astro_manual" == "1" ]]; then selected="$astro_binary";
+    if [[ -n "$gta_profile" ]]; then selected="$gta_binary";
+    elif [[ "$astro_manual" == "1" ]]; then selected="$astro_binary";
     elif [[ "$up_adapter" == taa_paths_v1 && -x "$taa_binary" ]]; then selected="$taa_binary"; fi
     export KYTY_UPSCALER_PROFILE="$up_profile" KYTY_UPSCALER="$up_kind" KYTY_UPSCALE_PRESET="$up_preset"
     if [[ -n "$up_output" ]]; then export KYTY_UPSCALE_OUTPUT="$up_output"; fi
@@ -380,6 +415,10 @@ fi
 if [[ "${KYTY_UPSCALER:-game}" == hlx_* || "${KYTY_UPSCALER:-game}" == auto ]] && [[ ! -f "$hlx_fsr4_dll" ]]; then
     echo "[Kyty launcher] HLX FSR 4 is missing from $beta_data/upscalers/dlls; using the game's own upscaler for this launch." >&2
     export KYTY_UPSCALER=game
+    if [[ -n "$gta_profile" ]]; then
+        unset KYTY_RENDER_PRESET_PATCH KYTY_FRAMEGEN_WORKING_HEIGHT
+        export KYTY_FRAMEGEN=off
+    fi
 fi
 # Keep the legacy backends launchable when a profile enables the newer ray-tracing option.
 # An activity is an explicit launch request, so report when the chosen backend cannot open it.
@@ -468,7 +507,7 @@ fi
 # The emulator built from Superkeka's 2026-11-13 main (native and the upscaler family) no longer has
 # --shader-optimization-type, which the launcher still sends; it would refuse to start. The older backends keep it.
 case "$(basename -- "$selected")" in
-    kyty_emulator_native|kyty_emulator_native_upscaler|kyty_emulator_auto_upscaler|kyty_emulator_launcher_taa_fg|kyty_emulator_upscaling)
+    kyty_emulator_native|kyty_emulator_native_upscaler|kyty_emulator_auto_upscaler|kyty_emulator_launcher_taa_fg|kyty_emulator_upscaling|kyty_emulator_gta_vi)
         args=()
         while (($#)); do
             case "$1" in

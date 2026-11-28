@@ -330,13 +330,26 @@ int main(int argc, char** argv) {
 	if (!adapter) return 6;
 	ID3D12Device* dev = nullptr;
 	Check(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "device");
+	// KYTY_HLX_QUEUE=compute (2026-11-28): the upscaler runs on a compute queue (vkd3d: a Vulkan compute queue, an
+	// amdgpu compute ring) instead of the direct queue, which shares the graphics ring with the title's native stream:
+	// there the frame's FSR 4 job waited behind the title's command submission before it could start (1.1-1.3 ms a
+	// frame on the BC-250, GTA VI). Everything this helper records (timestamps, one resolve, the FFX dispatch) is
+	// legal on a compute list. Default: the direct queue, as before.
+	static const bool compute_queue = [] {
+		const char* v = getenv("KYTY_HLX_QUEUE");
+		return v != nullptr && strcmp(v, "compute") == 0;
+	}();
+	const D3D12_COMMAND_LIST_TYPE qtype = compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
 	ID3D12CommandQueue*       queue = nullptr;
 	D3D12_COMMAND_QUEUE_DESC  qd {};
+	qd.Type = qtype;
 	Check(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)), "queue");
+	printf("HLX_SERVER queue %s\n", compute_queue ? "compute" : "direct");
+	fflush(stdout);
 	ID3D12CommandAllocator*    alloc = nullptr;
 	ID3D12GraphicsCommandList* list  = nullptr;
-	Check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)), "alloc");
-	Check(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list)), "list");
+	Check(dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&alloc)), "alloc");
+	Check(dev->CreateCommandList(0, qtype, alloc, nullptr, IID_PPV_ARGS(&list)), "list");
 	list->Close();
 	ID3D12Fence* fence = nullptr;
 	Check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "fence");
@@ -495,7 +508,7 @@ int main(int argc, char** argv) {
 			// HLX DLSS Model E: NGX on the same shared textures, created lazily (first DLSS frame).
 			st = dlss_path && dlss.Load(dlss_path, dlss_appdata ? dlss_appdata : "C:\\", dev)
 			         ? (dlss.Evaluate(list, tex, f.rw, f.rh, f.ow, f.oh, f.jitter, f.mv_scale, f.pre_exposure, f.frame_ms, f.reset != 0,
-			                          lay.flags) == NVSDK_NGX_Result_Success
+			                          lay.flags, got == sizeof(f) && f.sharpen != 0 ? f.sharpness : 0.0f) == NVSDK_NGX_Result_Success
 			                ? 0u
 			                : 2u)
 			         : 3u;

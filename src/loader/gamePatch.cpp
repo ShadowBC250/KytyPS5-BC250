@@ -47,6 +47,10 @@ struct LiveCheat {
     uint8_t modified = 0;
 };
 struct Plan {
+    bool strict_rva = false;
+    bool relocate_console_immediates = true;
+    bool restart_only = false;
+    uint64_t source_base = 0;
     std::vector<CheatRecord> cheats;
 	std::string              title_id;
 	std::string              version;
@@ -93,7 +97,11 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	    !root.contains("process") || !root.contains("mods")) {
 		return Fail(error, "expected a GoldHEN-style mods JSON file");
 	}
-	plan->title_id = root["id"].get<std::string>();
+	plan->strict_rva = root.contains("source_base");
+    if (plan->strict_rva) plan->source_base = std::stoull(root["source_base"].get<std::string>(), nullptr, 16);
+    plan->relocate_console_immediates = root.value("relocate_console_immediates", true);
+    plan->restart_only = root.value("restart_only", false);
+    plan->title_id = root["id"].get<std::string>();
 	plan->version  = root["version"].get<std::string>();
 	plan->process  = root["process"].get<std::string>();
 
@@ -151,7 +159,51 @@ bool IsZero(const std::vector<uint8_t>& bytes) {
 	return std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte == 0; });
 }
 
+// Exact-RVA plans may write verified file-backed bytes or zero-filled executable page padding.
+bool StrictWriteRange(const Program& program, const Write& w) {
+    if (!IsInsideProgram(program, w.target_address, w.off.size())) return false;
+    const auto rva = w.target_address - program.base_vaddr;
+    const auto end = rva + w.off.size();
+    if (end < rva) return false;
+    const auto* eh = program.elf->GetEhdr();
+    const auto* ph = program.elf->GetPhdr();
+    for (Elf64_Half i = 0; i < eh->e_phnum; ++i) {
+        const auto& s = ph[i];
+        if (s.p_type != PT_LOAD || s.p_memsz == 0 || rva < s.p_vaddr) continue;
+        const auto file_end = s.p_vaddr + s.p_filesz;
+        const auto mem_end = s.p_vaddr + s.p_memsz;
+        if (end <= file_end) return true;
+        if ((s.p_flags & PF_X) && s.p_filesz == s.p_memsz && s.p_align &&
+            (s.p_align & (s.p_align-1)) == 0 && rva >= mem_end &&
+            end <= ((mem_end+s.p_align-1)&~(s.p_align-1)) && IsZero(w.off)) {
+            for (Elf64_Half j=0; j<eh->e_phnum; ++j) {
+                if (j != i && ph[j].p_type == PT_LOAD && ph[j].p_memsz &&
+                    rva < ph[j].p_vaddr+ph[j].p_memsz && ph[j].p_vaddr < end) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_base) {
+    if (plan->strict_rva) {
+        for (auto& w: plan->writes) {
+            if (w.source_address < source_base || w.source_address-source_base >= program.mapped_size) return false;
+            Translate(program, source_base, w.source_address, &w.target_address);
+            if (!StrictWriteRange(program,w) ||
+                std::memcmp(reinterpret_cast<const void*>(w.target_address),w.off.data(),w.off.size()) != 0) {
+                ::printf("Game cheat: strict original-byte mismatch at source 0x%llx\n",
+                         static_cast<unsigned long long>(w.source_address));
+                return false;
+            }
+        }
+        for (size_t i=0;i<plan->writes.size();++i) for(size_t j=i+1;j<plan->writes.size();++j) {
+            const auto& a=plan->writes[i]; const auto& z=plan->writes[j];
+            if (a.target_address < z.target_address+z.off.size() && z.target_address < a.target_address+a.off.size()) return false;
+        }
+        return true;
+    }
 	for (auto& write: plan->writes) {
 		Translate(program, source_base, write.source_address, &write.target_address);
 		if (!IsZero(write.off) &&
@@ -165,6 +217,11 @@ bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_ba
 }
 
 bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
+    if (plan->strict_rva) {
+        if (!Common::EqualNoCase(program.file_name.filename().string(),plan->process)) return false;
+        *source_base=plan->source_base;
+        return TranslateAndValidate(plan,program,*source_base);
+    }
 	const auto anchor = std::find_if(plan->writes.begin(), plan->writes.end(),
 	                                 [](const Write& write) { return !IsZero(write.off); });
 	if (anchor == plan->writes.end() || program.mapped_size < anchor->off.size()) {
@@ -314,7 +371,7 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 	}
 
 	// The title's own executable is the one whose address on the console is known.
-	if (Common::EqualNoCase(program.file_name.filename().string(), plan->process) && program.base_vaddr != kConsoleBase) {
+	if (plan->relocate_console_immediates && Common::EqualNoCase(program.file_name.filename().string(), plan->process) && program.base_vaddr != kConsoleBase) {
 		Moved moved;
 		for (auto& write: plan->writes) {
 			MoveConsoleAddresses(&write.on, program, &moved);
@@ -353,7 +410,7 @@ void PublishCheats(const Plan& plan, const Program* program, uint64_t source_bas
         c.info.name = entry.name;
         c.info.enabled = entry.enabled;
         c.info.applied = entry.enabled && program != nullptr;
-        if (program && entry.writes.size() == 1) {
+        if (program && !plan.restart_only && entry.writes.size() == 1) {
             const auto& w = entry.writes.front();
             uint64_t target = 0;
             Translate(*program, source_base, w.source_address, &target);
@@ -498,6 +555,18 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 		::printf("Game cheat error: %s\n", error.c_str());
 		return false;
 	}
+    if (plan.strict_rva) {
+        if (!TranslateAndValidate(&plan,*main_program,plan.source_base)) {
+            ::printf("Game cheat error: exact-RVA plan failed validation; no writes applied\n");
+            return false;
+        }
+        if (plan.writes.empty()) {
+            PublishCheats(plan,main_program,plan.source_base);
+            return true;
+        }
+        g_pending_plan=std::make_unique<Plan>(std::move(plan));
+        return ApplyPending(main_program) && g_pending_plan==nullptr;
+    }
     PublishCheats(plan, nullptr, 0);
 	if (plan.writes.empty()) {
 		return true;

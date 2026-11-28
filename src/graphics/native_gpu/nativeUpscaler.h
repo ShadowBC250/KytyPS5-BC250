@@ -91,8 +91,12 @@ bool DepthTargetWanted();
 void NoteDepthTarget(uint64_t base, uint32_t w, uint32_t h, uint32_t z_info);
 // From the translator at a DISPATCH_DIRECT: true when it is a verified accumulate boundary.
 bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary* out);
+// The user data pair a profiled scene/UI composite reads its scene through (replaced by TakeComposite), and whether a
+// draw of `count` vertices can be that composite.
+uint32_t CompositeUserData();
+bool     CompositeDrawCount(uint32_t count);
 // Startup TAA presets: upscale the post-processed scene at its final UI composite.
-// Returns a boundary to execute before that draw and a private replacement for PS user data 0:1.
+// Returns a boundary to execute before that draw and a private replacement for PS user data CompositeUserData():+1.
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
                    Boundary* out, uint64_t* replacement_ud);
 // From the translator at every DISPATCH_DIRECT: true for the title's prepare_inputs, prepare_reactivity and

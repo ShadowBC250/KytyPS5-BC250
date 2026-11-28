@@ -240,4 +240,230 @@ inline std::optional<bool> DepthInverted(const float* depth, size_t n) {
 	return std::nullopt;
 }
 
+// ---- jitter from the image (a title whose TAA reads no jitter, only weights derived from it: Grand Theft Auto VI) ----
+// Where nothing moves (motion vectors ~0), the content of two consecutive jittered frames is displaced by exactly the
+// change of the camera jitter: content rendered with jitter J shows at its unjittered position + J (FidelityFX's
+// convention: the sample at a pixel centre is the unjittered point centre - J). StaticShift measures that sub-pixel
+// displacement (render pixels, x right, y down); FitJitter finds the constant pair whose frame-to-frame change it is.
+struct Shift {
+	double   dx = 0, dy = 0;
+	uint32_t n  = 0;
+};
+// prev / cur: luminance planes (w x h, `pitch` elements, one plane pixel = `factor` render pixels); mv: 2 floats a pixel.
+// still: the largest |motion vector| component counted as no motion, in the vectors' own units.
+inline std::optional<Shift> StaticShift(const float* prev, const float* cur, const float* mv, uint32_t w, uint32_t h, uint32_t pitch,
+                                        uint32_t factor, float still) {
+	auto L = [](float v) { return v / (v + 0.18f); }; // compresses highlights so they do not dominate the fit
+	double m[3][3] {}, v[3] {};
+	uint32_t n = 0;
+	for (uint32_t y = 2; y + 2 < h; y++) {
+		for (uint32_t x = 2; x + 2 < w; x++) {
+			const size_t i = static_cast<size_t>(y) * pitch + x;
+			bool static_here = true;
+			for (const size_t k: {i, i - 1, i + 1, i - pitch, i + pitch}) {
+				const float vx = mv[k * 2], vy = mv[k * 2 + 1];
+				static_here = static_here && std::isfinite(vx) && std::isfinite(vy) && std::fabs(vx) <= still && std::fabs(vy) <= still;
+			}
+			if (!static_here) continue;
+			const float s[6] = {prev[i - 1], prev[i + 1], prev[i - pitch], prev[i + pitch], prev[i], cur[i]};
+			const float t[4] = {cur[i - 1], cur[i + 1], cur[i - pitch], cur[i + pitch]};
+			bool ok = true;
+			for (float q: s) ok = ok && std::isfinite(q) && q >= 0.0f && q < 65504.0f;
+			for (float q: t) ok = ok && std::isfinite(q) && q >= 0.0f && q < 65504.0f;
+			if (!ok) continue;
+			const double gx = 0.25 * (L(s[1]) - L(s[0]) + L(t[1]) - L(t[0]));
+			const double gy = 0.25 * (L(s[3]) - L(s[2]) + L(t[3]) - L(t[2]));
+			const double dt = L(s[5]) - L(s[4]);
+			if (gx * gx + gy * gy < 1e-6 || std::fabs(dt) > 0.15) continue; // flat, or something else changed there
+			// dt = -(gx dx + gy dy) + e  (e: a brightness change between the frames)
+			const double r[3] = {-gx, -gy, 1.0};
+			for (int a = 0; a < 3; a++) {
+				for (int b = 0; b < 3; b++) m[a][b] += r[a] * r[b];
+				v[a] += r[a] * dt;
+			}
+			n++;
+		}
+	}
+	if (n < 4000) return std::nullopt;
+	// 3x3 solve (Cramer); a 2x2 gradient part close to singular (one-directional texture) is no measurement
+	auto det3 = [](const double a[3][3]) {
+		return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+		       a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+	};
+	const double d = det3(m);
+	const double g2 = m[0][0] * m[1][1] - m[0][1] * m[0][1];
+	if (!(std::fabs(d) > 1e-12) || g2 < 0.05 * m[0][0] * m[1][1]) return std::nullopt;
+	double sol[2];
+	for (int c = 0; c < 2; c++) {
+		double a[3][3];
+		for (int r = 0; r < 3; r++) {
+			for (int k = 0; k < 3; k++) a[r][k] = k == c ? v[r] : m[r][k];
+		}
+		sol[c] = det3(a) / d;
+	}
+	if (!std::isfinite(sol[0]) || !std::isfinite(sol[1]) || std::fabs(sol[0]) > 1.5 || std::fabs(sol[1]) > 1.5) return std::nullopt;
+	return Shift {sol[0] * factor, sol[1] * factor, n};
+}
+// The same displacement where things move: the previous frame is first moved by the motion vectors (bilinear, prev
+// position = x + kx * mv.x, y + ky * mv.y in plane pixels), what remains is the change of the jitter. Pixels whose
+// neighbours move differently (edges of moving things, disocclusions) are left out.
+inline std::optional<Shift> CompensatedShift(const float* prev, const float* cur, const float* mv, uint32_t w, uint32_t h, uint32_t pitch,
+                                             uint32_t factor, double kx, double ky, double max_motion) {
+	auto L = [](double v) { return v / (v + 0.18); };
+	auto ok = [](float q) { return std::isfinite(q) && q >= 0.0f && q < 65504.0f; };
+	double m[3][3] {}, v[3] {};
+	uint32_t n = 0;
+	for (uint32_t y = 3; y + 3 < h; y++) {
+		for (uint32_t x = 3; x + 3 < w; x++) {
+			const size_t i  = static_cast<size_t>(y) * pitch + x;
+			const float  vx = mv[i * 2], vy = mv[i * 2 + 1];
+			if (!std::isfinite(vx) || !std::isfinite(vy)) continue;
+			const double mx = kx * vx, my = ky * vy;
+			if (std::fabs(mx) > max_motion || std::fabs(my) > max_motion) continue;
+			bool coherent = true;
+			for (const size_t k: {i - 1, i + 1, i - pitch, i + pitch}) {
+				const float ax = mv[k * 2], ay = mv[k * 2 + 1];
+				coherent = coherent && std::isfinite(ax) && std::isfinite(ay) && std::fabs(kx * ax - mx) < 0.05 && std::fabs(ky * ay - my) < 0.05;
+			}
+			if (!coherent) continue;
+			const double px = x + mx, py = y + my;
+			if (px < 2 || py < 2 || px > w - 3 || py > h - 3) continue;
+			const int    x0 = static_cast<int>(std::floor(px)), y0 = static_cast<int>(std::floor(py));
+			const double fx = px - x0, fy = py - y0;
+			const size_t q  = static_cast<size_t>(y0) * pitch + x0;
+			const float  p00 = prev[q], p10 = prev[q + 1], p01 = prev[q + pitch], p11 = prev[q + pitch + 1];
+			const float  c = cur[i], cl = cur[i - 1], cr = cur[i + 1], cu = cur[i - pitch], cd = cur[i + pitch];
+			if (!(ok(p00) && ok(p10) && ok(p01) && ok(p11) && ok(c) && ok(cl) && ok(cr) && ok(cu) && ok(cd))) continue;
+			const double wp = (L(p00) * (1 - fx) + L(p10) * fx) * (1 - fy) + (L(p01) * (1 - fx) + L(p11) * fx) * fy;
+			const double gx = 0.5 * (L(cr) - L(cl)), gy = 0.5 * (L(cd) - L(cu));
+			const double dt = L(c) - wp;
+			if (gx * gx + gy * gy < 1e-6 || std::fabs(dt) > 0.15) continue;
+			const double r[3] = {-gx, -gy, 1.0};
+			for (int a2 = 0; a2 < 3; a2++) {
+				for (int b2 = 0; b2 < 3; b2++) m[a2][b2] += r[a2] * r[b2];
+				v[a2] += r[a2] * dt;
+			}
+			n++;
+		}
+	}
+	if (n < 4000) return std::nullopt;
+	auto det3 = [](const double a3[3][3]) {
+		return a3[0][0] * (a3[1][1] * a3[2][2] - a3[1][2] * a3[2][1]) - a3[0][1] * (a3[1][0] * a3[2][2] - a3[1][2] * a3[2][0]) +
+		       a3[0][2] * (a3[1][0] * a3[2][1] - a3[1][1] * a3[2][0]);
+	};
+	const double d  = det3(m);
+	const double g2 = m[0][0] * m[1][1] - m[0][1] * m[0][1];
+	if (!(std::fabs(d) > 1e-12) || g2 < 0.05 * m[0][0] * m[1][1]) return std::nullopt;
+	double sol[2];
+	for (int c2 = 0; c2 < 2; c2++) {
+		double a3[3][3];
+		for (int r2 = 0; r2 < 3; r2++) {
+			for (int k = 0; k < 3; k++) a3[r2][k] = k == c2 ? v[r2] : m[r2][k];
+		}
+		sol[c2] = det3(a3) / d;
+	}
+	if (!std::isfinite(sol[0]) || !std::isfinite(sol[1]) || std::fabs(sol[0]) > 1.5 || std::fabs(sol[1]) > 1.5) return std::nullopt;
+	return Shift {sol[0] * factor, sol[1] * factor, n};
+}
+struct JitterFit {
+	uint32_t block = 0, dword_x = 0, dword_y = 0;
+	double   kx = 0, ky = 0;   // render pixels per constant unit, sign included (FidelityFX jitter = value x k)
+	double   rx = 0, ry = 0;   // correlation of the measured displacement with the constant's change, per axis
+	int      pairs = 0;
+	double   max_x = 0, max_y = 0; // the largest |value| per axis
+	double   fit_kx = 0, fit_ky = 0; // the regression's own slopes (the image measurement reads short on fine detail)
+	[[nodiscard]] double Score() const { return std::min(std::fabs(rx), std::fabs(ry)); }
+};
+// cur[k] / prev[k]: the constant blocks of the frames after / before shift k. Pairs: adjacent dwords, or 4 apart (a
+// column of a column-major matrix). Returns the best candidates, best first; k snapped to pixels / UV / NDC units when close.
+inline std::vector<JitterFit> FitJitter(const std::vector<std::vector<std::vector<float>>>& cur, const std::vector<std::vector<std::vector<float>>>& prev,
+                                        const std::vector<Shift>& shifts, uint32_t render_w, uint32_t render_h, size_t keep = 5) {
+	std::vector<JitterFit> out;
+	if (cur.size() != shifts.size() || prev.size() != shifts.size() || shifts.size() < 12) return out;
+	const size_t blocks = cur[0].size();
+	for (size_t b = 0; b < blocks; b++) {
+		const size_t n = cur[0][b].size();
+		bool same = true;
+		for (size_t k = 0; k < shifts.size() && same; k++) same = cur[k].size() == blocks && prev[k].size() == blocks && cur[k][b].size() == n && prev[k][b].size() == n;
+		if (!same) continue;
+		for (size_t i = 0; i < n; i++) {
+			for (size_t off: {size_t {1}, size_t {4}}) {
+				const size_t j = i + off;
+				if (j >= n) continue;
+				double sxx = 0, sdx = 0, sdd = 0, syy = 0, sdy = 0, see = 0;
+				double mx = 0, mx2 = 0, my = 0, my2 = 0; // the values themselves: a jitter sequence is centred on zero
+				int    moved = 0, used = 0;
+				double ax_max = 0, ay_max = 0;
+				bool   ok    = true;
+				for (size_t k = 0; k < shifts.size() && ok; k++) {
+					const double dX = static_cast<double>(cur[k][b][i]) - prev[k][b][i], dY = static_cast<double>(cur[k][b][j]) - prev[k][b][j];
+					if (std::isnan(dX) || std::isnan(dY)) continue; // (that frame's block was not read)
+					ok = std::isfinite(dX) && std::isfinite(dY) && std::fabs(dX) < 1e3 && std::fabs(dY) < 1e3;
+					used++;
+					if (dX != 0.0 && dY != 0.0) moved++;
+					mx += cur[k][b][i]; mx2 += static_cast<double>(cur[k][b][i]) * cur[k][b][i];
+					my += cur[k][b][j]; my2 += static_cast<double>(cur[k][b][j]) * cur[k][b][j];
+					ax_max = std::max(ax_max, std::fabs(static_cast<double>(cur[k][b][i])));
+					ay_max = std::max(ay_max, std::fabs(static_cast<double>(cur[k][b][j])));
+					sxx += dX * dX; sdx += shifts[k].dx * dX; sdd += shifts[k].dx * shifts[k].dx;
+					syy += dY * dY; sdy += shifts[k].dy * dY; see += shifts[k].dy * shifts[k].dy;
+				}
+				if (!ok || used < 12 || moved < used * 3 / 4 || sxx <= 0 || syy <= 0 || sdd <= 0 || see <= 0) continue;
+				{ // centred: |mean| well under the spread (filter weights derived from the jitter are all positive: not jitter)
+					const double kn = static_cast<double>(used);
+					const double ax = mx / kn, ay = my / kn, vx = mx2 / kn - ax * ax, vy = my2 / kn - ay * ay;
+					if (!(vx > 0 && vy > 0) || std::fabs(ax) > 0.6 * std::sqrt(vx) || std::fabs(ay) > 0.6 * std::sqrt(vy)) continue;
+				}
+				JitterFit f;
+				f.block = static_cast<uint32_t>(b); f.dword_x = static_cast<uint32_t>(i); f.dword_y = static_cast<uint32_t>(j);
+				f.kx = sdx / sxx; f.ky = sdy / syy;
+				f.rx = sdx / std::sqrt(sxx * sdd); f.ry = sdy / std::sqrt(syy * see);
+				f.pairs = used;
+				f.max_x = ax_max;
+				f.max_y = ay_max;
+				if (f.Score() < 0.5) continue;
+				out.push_back(f);
+			}
+		}
+	}
+	std::sort(out.begin(), out.end(), [](const JitterFit& a, const JitterFit& b) { return a.Score() > b.Score(); });
+	// The same series stored twice (a copy of the constants) is one candidate, not a runner-up.
+	std::vector<JitterFit> unique;
+	for (const auto& f: out) {
+		bool dup = false;
+		for (const auto& u: unique) dup = dup || (u.rx == f.rx && u.ry == f.ry && u.kx == f.kx && u.ky == f.ky);
+		if (!dup) unique.push_back(f);
+	}
+	out = std::move(unique);
+	if (out.size() > keep) out.resize(keep);
+	// Units from the values' own size (a Halton-like jitter reaches ~0.5 pixel), the sign from the fit: pixels (max ~0.5),
+	// UV (max x w ~0.5) or NDC (max x w ~1). The fitted slope gives the sign; its size only has to be plausible
+	// ([0.05, 1.6] of the unit): GTA VI 11-27 measured 0.11..0.49 of NDC at r 0.93..0.99 (fine detail reads short).
+	for (auto& f: out) {
+		f.fit_kx = f.kx;
+		f.fit_ky = f.ky;
+		const double units_x[3] = {1.0, static_cast<double>(render_w), 0.5 * render_w};
+		const double units_y[3] = {1.0, static_cast<double>(render_h), 0.5 * render_h};
+		int    best = -1;
+		double err  = 1e9;
+		for (int u = 0; u < 3; u++) {
+			const double px = f.max_x * units_x[u], py = f.max_y * units_y[u]; // the largest jitter in pixels in that unit
+			const double e  = std::fabs(std::log(px / 0.5)) + std::fabs(std::log(py / 0.5));
+			const double sx = std::fabs(f.kx) / units_x[u], sy = std::fabs(f.ky) / units_y[u];
+			if (px > 0.25 && px < 0.8 && py > 0.25 && py < 0.8 && sx > 0.05 && sx < 1.6 && sy > 0.05 && sy < 1.6 && e < err) {
+				err  = e;
+				best = u;
+			}
+		}
+		if (best >= 0) {
+			f.kx = f.kx < 0 ? -units_x[best] : units_x[best];
+			f.ky = f.ky < 0 ? -units_y[best] : units_y[best];
+		} else {
+			f.rx = f.ry = 0; // no consistent unit: not a jitter
+		}
+	}
+	std::sort(out.begin(), out.end(), [](const JitterFit& a, const JitterFit& b) { return a.Score() > b.Score(); });
+	return out;
+}
+
 } // namespace NativeUpscaler::TaaCalibration

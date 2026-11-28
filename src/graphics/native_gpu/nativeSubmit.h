@@ -342,6 +342,9 @@ public:
 	bool RelayInterrupt(uint64_t va, uint32_t ref, uint32_t ctx) { return m_kfd_relay != nullptr && m_kfd_relay->RelayInterrupt(va, ref, ctx); }
 	// Invalidates the KFD VMIDs' TLBs without a KFD ioctl; true once done.
 	void SetKfdTlbFlush(std::function<bool()> flush) { m_kfd_tlb_flush = std::move(flush); }
+	// KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point among the guest buffers translated so far (the
+	// shadow's); a KFD submission waits for updates up to it only. nullptr: every deferred one.
+	void SetVaUpto(const std::atomic<uint64_t>* upto) { m_va_upto = upto; }
 
 	// KYTY_NATIVE_GPU_KFD_QUEUES: compute submissions to the ring indexes in `rings` (bits below
 	// kMaxKfdQueues) go to KFD user-mode queues, one per index, rung by doorbell instead of a CS
@@ -655,6 +658,9 @@ public:
 				return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
 			}();
 			const bool flush = flush_env == 1 || (flush_env == -1 && m_kfd_tlb_flush);
+			// The page-table updates the title's mapping calls left (KYTY_NATIVE_GPU_VA_DEFER) land before the queue
+			// runs anything, and before the TLB flush below, which must not run ahead of them.
+			m_gem->WaitVaDeferred(m_va_upto != nullptr ? m_va_upto->load(std::memory_order_acquire) : ~0ull);
 			m_gem->RefreshVaCompletion();
             if (const uint64_t changes = m_gem->VaChanges(); flush && m_kfd_va_changes.Needs(changes)) {
 				const double tf = NowSec();
@@ -1216,6 +1222,7 @@ private:
 	std::function<void(uint32_t)> m_kfd_queue_hook; // SetKfdQueueHook
 	uint32_t m_kfd_calibration = 0; // SetKfdCalibration
 	std::function<bool()>         m_kfd_tlb_flush;  // SetKfdTlbFlush
+	const std::atomic<uint64_t>*  m_va_upto = nullptr; // SetVaUpto
 	uint32_t    m_trace_submits = 0; // KYTY_NATIVE_GPU_KFD_TRACE
 	uint32_t    m_tail_refused  = 0; // gfx IBs refused by the CpShadowTailOk check
 	uint32_t    m_kfd_multi_ib  = 0; // KFD submissions of more than one IB, logged

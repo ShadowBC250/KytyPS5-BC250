@@ -256,7 +256,8 @@ public:
 		ClearPages(vaddr, size);
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_gem != nullptr) {
-			m_gem->UnbindView(vaddr, size);
+			const bool unmapped = m_gem->UnbindView(vaddr, size);
+			if (Libs::Graphics::NativeGpu::GemBacking::StrictPrtFenceWanted()) EXIT_IF(!unmapped);
 		}
 #endif
 #endif

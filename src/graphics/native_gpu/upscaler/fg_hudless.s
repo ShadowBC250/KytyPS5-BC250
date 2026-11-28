@@ -8,10 +8,12 @@
 // sees a difference over the whole scene and replaces the interpolated image with the real frame.
 // wave64, one 64-lane group per 8x8 tile, 1-D local id in v0.
 // user SGPRs: s[0:1] table {scene T# 8 dw, out V# 4 dw}, s2 width, s3 height, s4 pitch (elements); s5 TGID_X, s6 TGID_Y.
+// Table +0x38 non-zero: an 8_8_8_8 display (Grand Theft Auto VI: R8G8B8A8_UNORM, R in bits 0-7, alpha 255) instead of 2_10_10_10.
   s_load_dwordx8 s[8:15], s[0:1], 0x0
   s_load_dwordx4 s[16:19], s[0:1], 0x20
   s_load_dword s28, s[0:1], 0x34          // display pixels already encoded
   s_load_dword s27, s[0:1], 0x30          // display_mirror_x
+  s_load_dword s29, s[0:1], 0x38          // 8-bit display
   v_and_b32 v1, 7, v0
   v_lshrrev_b32 v2, 3, v0
   v_lshl_add_u32 v1, s5, 3, v1
@@ -69,10 +71,25 @@
   v_cvt_f32_f16 v8, v8
   v_cvt_f32_f16 v9, v9
 .Lquantize:
-  // 10-bit UNORM: clamp, x 1023, round to nearest
   v_med3_f32 v7, v7, 0, 1.0
   v_med3_f32 v8, v8, 0, 1.0
   v_med3_f32 v9, v9, 0, 1.0
+  s_cmp_eq_u32 s29, 0
+  s_cbranch_scc1 .Lten
+  // 8-bit UNORM: x 255, round to nearest, R G B A from the low byte
+  v_mov_b32 v10, 0x437f0000               // 255.0
+  v_fma_f32 v7, v7, v10, 0.5
+  v_fma_f32 v8, v8, v10, 0.5
+  v_fma_f32 v9, v9, v10, 0.5
+  v_cvt_u32_f32 v7, v7
+  v_cvt_u32_f32 v8, v8
+  v_cvt_u32_f32 v9, v9
+  v_lshl_or_b32 v7, v8, 8, v7
+  v_lshlrev_b32 v9, 16, v9
+  v_or3_b32 v7, v7, v9, 0xff000000        // alpha 1.0
+  s_branch .Lstore
+.Lten:
+  // 10-bit UNORM: clamp, x 1023, round to nearest
   v_mov_b32 v10, 0x447fc000               // 1023.0
   v_fma_f32 v7, v7, v10, 0.5
   v_fma_f32 v8, v8, v10, 0.5
@@ -83,6 +100,7 @@
   v_lshl_or_b32 v7, v8, 10, v7
   v_lshlrev_b32 v9, 20, v9
   v_or3_b32 v7, v7, v9, 0xc0000000        // alpha 1.0
+.Lstore:
   buffer_store_dword v7, v3, s[16:19], 0 idxen
 .Lend:
   s_endpgm

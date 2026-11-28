@@ -224,6 +224,13 @@ private:
 	uint32_t                           m_open_dcb = 0, m_open_acb = 0;
 };
 thread_local uint64_t t_trace_job = 0; // the submission the worker is translating
+// KYTY_NATIVE_GPU_VA_DEFER: set while a LabelPipeline job (stamped with its page-table point when the guest submitted it)
+// is translated; Shadow::Submit stamps any other submission with the point when it runs.
+thread_local bool t_va_job = false;
+struct VaJobScope {
+	bool outer = std::exchange(t_va_job, true);
+	~VaJobScope() { t_va_job = outer; }
+};
 
 // KYTY_NATIVE_GPU_AUDIT=1: log-only measurements, summed over the whole run. CPU clocks (CLOCK_MONOTONIC) and counters
 // only: nothing the GPU runs changes (no packet is added, removed or altered, no segment or point moves, no buffer is
@@ -1153,7 +1160,8 @@ public:
 		}
 		return pasid;
 	}
-	void SetPasid(uint32_t pasid) { m_pasid = pasid; }
+	void SetPasid(uint32_t pasid) { std::lock_guard<std::mutex> lock(m_mutex); m_pasid = pasid; }
+	bool LodReady() { std::lock_guard<std::mutex> lock(m_mutex); return m_fd >= 0 && m_pasid != 0; }
 	// One report of `size` bytes at `va` in whichever VMID serves this VM now, finished when this
 	// returns 0. -ESRCH: the VM holds no VMID at the moment (nothing of it on the GPU).
 	int Report(uint64_t va, uint32_t size) { return Call(3u | (m_pasid << 8u), size, va, nullptr); }
@@ -1538,8 +1546,29 @@ public:
 	// `source`: where `dcb`'s dwords sit in guest memory when it is not the guest's buffer itself (a chunk of
 	// one LabelPipeline flattened), for direct runs. `agr`: a DCB of the AGR queue, through its own translator
 	// (CreateAgrTranslatorLocked). `pre`: an ACB already translated (FinishAcb); everything up to its translation is done.
+	// KYTY_NATIVE_GPU_VA_DEFER: see m_jobs_va_all.
+	uint64_t VaDeferredNow() const {
+#if KYTY_GEM_BACKING_SUPPORTED
+		return m_gem != nullptr ? m_gem->VaDeferredPoint() : 0;
+#else
+		return 0;
+#endif
+	}
+	void NoteJobVa(uint64_t point, bool gfx) {
+		for (auto* a: {&m_jobs_va_all, gfx ? &m_jobs_va_gfx : nullptr}) {
+			if (a == nullptr) {
+				continue;
+			}
+			uint64_t cur = a->load(std::memory_order_relaxed);
+			while (cur < point && !a->compare_exchange_weak(cur, point, std::memory_order_release, std::memory_order_relaxed)) {
+			}
+		}
+	}
 	bool Submit(std::span<const uint32_t> dcb, bool acb = false, Pm4TranslateResult* out = nullptr,
 	            const std::vector<SourcePiece>* source = nullptr, bool agr = false, AcbTranslation* pre = nullptr) {
+		if (!t_va_job) {
+			NoteJobVa(VaDeferredNow(), !acb); // not one of LabelPipeline's jobs: the guest's thread submits it now
+		}
 		const double                t_enter = NowSecShadow();
 		std::lock_guard<std::mutex> lock(m_mutex);
 		const double                t_locked = NowSecShadow();
@@ -1689,6 +1718,22 @@ public:
 		m_direct_dw += result.stats.direct_dw;
 		m_context_ops += result.stats.context_ops;
 		m_context_checks += result.stats.context_checks;
+		if (result.stats.cond_state_ranges != 0) {
+			// SetCondState: a title's COND_EXEC range that writes registers went to the GPU as written. Told a few times
+			// (with the totals), then only in the per-flip statistics.
+			m_cond_state_ranges += result.stats.cond_state_ranges;
+			m_cond_state_regs += result.stats.cond_state_regs;
+			m_cond_state_unloadable += result.stats.cond_state_unloadable;
+			if (m_cond_state_told < 4 || (result.stats.cond_state_unloadable != 0 && m_cond_state_told < 16)) {
+				m_cond_state_told++;
+				std::fprintf(stderr,
+				             "native shadow: %s %llu: %u COND_EXEC range(s) writing registers left to the GPU (%u context registers "
+				             "now the GPU's, %u not restored by a LOAD from S); %llu so far\n",
+				             kind, static_cast<unsigned long long>(frame), result.stats.cond_state_ranges, result.stats.cond_state_regs,
+				             result.stats.cond_state_unloadable, static_cast<unsigned long long>(m_cond_state_total + result.stats.cond_state_ranges));
+			}
+			m_cond_state_total += result.stats.cond_state_ranges;
+		}
 		for (size_t i = 0; i < 256; i++) {
 			m_changed_ops[acb ? 1 : 0][i] += result.stats.changed_ops[i];
 			m_ops[acb ? 1 : 0][i] += result.stats.ops[i];
@@ -1936,6 +1981,24 @@ public:
 				}
 				if (!result.unknown_detail.empty()) {
 					std::fprintf(stderr, "\n");
+				}
+			}
+			// KYTY_NATIVE_GPU_DUMP_REFUSED=N (diagnostics): the first N refused buffers as translated, to
+			// refused_<kind>_<frame>.bin in KYTY_NATIVE_GPU_DUMP_DIR.
+			static const uint32_t dump_refused = [] {
+				const char* v = std::getenv("KYTY_NATIVE_GPU_DUMP_REFUSED");
+				return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u;
+			}();
+			if (m_refused_dumped < dump_refused) {
+				m_refused_dumped++;
+				const char*       dir  = std::getenv("KYTY_NATIVE_GPU_DUMP_DIR");
+				const std::string path = std::string(dir != nullptr && dir[0] != '\0' ? dir : ".") + "/refused_" + kind + "_" +
+				                         std::to_string(frame) + ".bin";
+				if (std::FILE* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
+					std::fwrite(dcb.data(), 4, dcb.size(), f);
+					std::fclose(f);
+					std::fprintf(stderr, "native shadow: refused %s %llu written to %s (%zu dwords)\n", kind,
+					             static_cast<unsigned long long>(frame), path.c_str(), dcb.size());
 				}
 			}
 			m_refused++;
@@ -2944,6 +3007,12 @@ public:
 			std::fprintf(stderr, "native shadow: context push/pop/clear per flip: %.2f, libSceAgc's checks around them left out: %.2f\n",
 			             static_cast<double>(m_context_ops) / m_flips, static_cast<double>(m_context_checks) / m_flips);
 			m_context_ops = m_context_checks = 0;
+			if (m_cond_state_ranges != 0) {
+				std::fprintf(stderr, "native shadow: COND_EXEC ranges writing registers per flip: %.2f (%.1f context registers left to the GPU, %.2f not LOADed from S)\n",
+				             static_cast<double>(m_cond_state_ranges) / m_flips, static_cast<double>(m_cond_state_regs) / m_flips,
+				             static_cast<double>(m_cond_state_unloadable) / m_flips);
+				m_cond_state_ranges = m_cond_state_regs = m_cond_state_unloadable = 0;
+			}
 			if (m_cp_shadow != CpShadowMode::Off) {
 				const uint64_t guards  = m_cp_batch[0].guards + m_cp_batch[1].guards;
 				const uint64_t resumes = m_cps_resumes + m_cp_batch[0].resumes + m_cp_batch[1].resumes;
@@ -4224,6 +4293,7 @@ public:
 		                                                                     std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms").c_str(),
 		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY",
 		             (NowSecShadow() - t0) * 1e3);
+		VaJournal::PrintSummary("native shadow stop");
 		if (gl2_flush != 0) {
 			std::fprintf(stderr, "native shadow: stop: GL2 invalidated %u times for the releases\n", gl2_flush);
 		}
@@ -4391,6 +4461,7 @@ public:
 				nanosleep(&nap, nullptr);
 			}
 		}
+		VaJournal::WriteRingFile(trigger.c_str());
 		WriteGpuFault(trigger, outcome);
 		std::fprintf(stderr, "native watch: %s: title's GPU work %s, exit %d\n", trigger.c_str(), outcome, m_watch_exit_code);
 		std::fflush(stderr);
@@ -4549,6 +4620,10 @@ public:
 			              s.stream_parked ? " (parked)" : "", static_cast<unsigned long long>(f.addr), f.status, FaultVmid(f.status),
 			              FaultCid(f.status), FaultWrite(f.status) ? "write" : "read", flags, err != 0 ? ", fence " : "",
 			              err != 0 ? std::strerror(-err) : "");
+			if (trig == WatchTrigger::VmFault) {
+				const std::string page = m_gem != nullptr ? m_gem->DescribeGpuPage(f.addr) : std::string();
+				VaJournal::DumpFault(f.addr, f.status, page.c_str(), stderr, !m_watch_fault_exit);
+			}
 			if (trig == WatchTrigger::StreamParkLog) {
 				std::fprintf(stderr, "native watch: CPU-side stall: the CP waits for stream chunk %u the worker owes (%s)\n", flag + 1u, detail);
 				continue;
@@ -4849,6 +4924,7 @@ private:
 		}
 		if (LodStatsHw::Instance().On() && LodStatsHw::Instance().InvalidateKfdTlb() == 0) {
 			m_submitter->SetKfdTlbFlush([] { return LodStatsHw::Instance().InvalidateKfdTlb() == 0; });
+			m_submitter->SetVaUpto(&m_jobs_va_all);
 			std::fprintf(stderr, "native shadow: KFD TLB flushes by the kyty-lodhw helper when queues are made and after GEM_VA changes\n");
 		} else {
 			std::fprintf(stderr, "native shadow: no KFD TLB flush through kyty-lodhw (helper missing or older than op 14)\n");
@@ -5289,6 +5365,12 @@ private:
 				AppendStreamWaitLocked(batch, n, hcs != nullptr && hcs->EndOn(false));
 			}
 			const uint64_t before = m_last_seq;
+			// KYTY_NATIVE_GPU_VA_DEFER: the kernel orders this CS after every page-table update issued so far, not the
+			// chunks the chain takes on later.
+			m_stream_head_va = VaDeferredNow();
+            // Capture before the CS ioctl: a concurrent mapping after the sample
+            // causes a conservative chain break instead of being missed.
+            m_stream_head_generation = m_gem->VaChanges();
 			SubmitBufferLocked(batch, 0, true); // it chains on: the job ends where the stream does
 			if (m_disabled || m_last_seq == before) {
 				m_stream = StreamState::Off; // the CS never ran: no CP waits for the trampoline
@@ -5296,12 +5378,45 @@ private:
 			}
 			m_stream_head_seq = m_last_seq;
 			NoteStream('H', n, m_last_seq, 0);
+			VaJournal::StreamHead(n, m_last_seq, m_stream_head_generation);
 			m_stream_handles  = m_gem->CreatedHandles().size();
 			m_stream_pending  = n;
 			m_stream          = StreamState::Cont;
 			m_stream_head_t   = NowSecShadow();
 			m_watch_stream_open.store(true, std::memory_order_release);
 			m_stream_chunks++;
+			return;
+		}
+		// KYTY_NATIVE_GPU_VA_DEFER: a buffer the title submitted after a mapping call whose page-table update was left for
+		// later must not ride on the head's CS, which the kernel ordered before that update (GPU page fault, 21:13 run):
+		// the chain ends here and this chunk goes as a CS of its own, which the kernel runs after the update.
+        static const bool renew_on_remap=[] {
+            const char* p=std::getenv("KYTY_NATIVE_GPU_STREAM_VM_RENEW");
+            return p && p[0]=='1';
+        }();
+        const uint64_t generation=m_gem->VaChanges();
+        const bool changed=renew_on_remap && generation!=m_stream_head_generation;
+		if (!m_stream_final && (changed || (m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire) > m_stream_head_va)) {
+			PublishStreamLocked(m_stream_pending, 0, 0);
+			m_stream       = StreamState::Off;
+			m_cp_stream_on = false;
+			m_stream_breaks++;
+            VaJournal::StreamBreak(m_stream_pending,
+                (changed ? 1u : 0u) | ((m_acb_rings ? m_jobs_va_gfx : m_jobs_va_all).load(std::memory_order_acquire) > m_stream_head_va ? 2u : 0u),
+                m_stream_head_generation, generation);
+            if(changed) {
+                ++m_stream_generation_breaks;
+                if(m_stream_generation_breaks==1 || m_stream_generation_breaks%1000==0)
+                    std::fprintf(stderr,"[stream-vm-renew] count=%llu old=%llu now=%llu\n",
+                        (unsigned long long)m_stream_generation_breaks,
+                        (unsigned long long)m_stream_head_generation,(unsigned long long)generation);
+            }
+			if (m_va_stream_breaks++ < 4 || m_va_stream_breaks % 1000 == 0) {
+				std::fprintf(stderr, "native shadow: stream chain ended at chunk %u for a page-table update the title's mapping left "
+				                     "for later (%llu so far)\n",
+				             m_stream_pending, static_cast<unsigned long long>(m_va_stream_breaks));
+			}
+			SubmitBufferLocked(batch, 0);
 			return;
 		}
 		// KYTY_NATIVE_GPU_STREAM_MAX_MS: amdgpu times the head's CS, not the progress inside it, so a legal long stream
@@ -6201,6 +6316,7 @@ private:
 				t->SetAtomicOps(atomics);
 				t->SetMemSemaphore(semaphore);
 				t->SetCondExec(cond_exec);
+				t->SetCondState(on("KYTY_NATIVE_GPU_COND_STATE", true));
 				t->SetMultiInst(multi_inst);
 			}
 			SetMemSemaphoreValidation(semaphore == MemSemaphore::AsIs);
@@ -6291,6 +6407,7 @@ private:
 			__sync_synchronize();
 		}
 		InitLodStatsHw();
+		if (EnvOn("KYTY_LOD_DIAG")) std::fprintf(stderr, "[lod-diag] S2 enabled; packet and report counters active\n");
 		InitPs5Regs();
 		InstallStopDrain();
 		m_translator.SetGdsAvailable(m_submitter->HasGds());
@@ -6377,7 +6494,7 @@ private:
 		// The LOD statistics banks of every draw and dispatch, for Kyty's GET_LOD_STATS
 		// (KYTY_LOD_STATS_MODE=usage, the default, or =banks; also when KYTY_LOD_STATS_LOG is set).
 		// KYTY_LOD_STATS_SCAN_DWORDS: how much of each first-level table is read.
-		if (LodBankScanOn() && !LodStatsHw::Instance().On()) {
+		if (LodBankScanOn() && !LodStatsHw::Instance().LodReady()) {
 			const char*    v      = std::getenv("KYTY_LOD_STATS_SCAN_DWORDS");
 			const uint32_t dwords = v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 1024u;
 			m_translator.SetLodBankScan(true, dwords);
@@ -6969,6 +7086,15 @@ private:
 	uint64_t              m_cps_pushes = 0, m_cps_pops = 0, m_cps_dcc_gpu = 0, m_cps_dcc_back = 0;
 	uint64_t              m_cps_wait_wraps = 0; // Pm4TranslateStats::cp_shadow_wait_wraps
 	uint64_t              m_context_ops = 0, m_context_checks = 0; // Pm4TranslateStats::context_ops / context_checks
+	uint64_t              m_cond_state_ranges = 0, m_cond_state_regs = 0, m_cond_state_unloadable = 0; // SetCondState, per flip
+	uint64_t              m_cond_state_total = 0;
+	// KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point (GemBacking::VaDeferredPoint) when the guest submitted
+	// a buffer translated so far, of all queues and of the gfx ring's; the stream head's when its CS went in.
+	std::atomic<uint64_t> m_jobs_va_all {0}, m_jobs_va_gfx {0};
+	uint64_t              m_stream_head_va    = 0;
+    uint64_t m_stream_head_generation=0, m_stream_generation_breaks=0;
+	uint64_t              m_va_stream_breaks  = 0;
+	uint32_t              m_cond_state_told  = 0;
 	uint64_t              m_cp_checks     = 0;
 	uint32_t              m_cp_check_busy = 0;
 	std::atomic<double>   m_cp_check_t {0.0};
@@ -7196,6 +7322,7 @@ private:
 	std::atomic<uint64_t> m_frames {0}; // the ACB thread reads it for the hang tests
 	uint64_t      m_completed      = 0;
 	uint32_t      m_refused        = 0;
+	uint32_t      m_refused_dumped = 0;
 	uint64_t      m_flattened      = 0; // buffers FlattenIndirectBuffers inlined
 	uint64_t                m_verbatim_dw   = 0; // Pm4TranslateStats::verbatim_dw over the flips being summed
 	uint64_t                m_total_dw      = 0;
@@ -7520,6 +7647,7 @@ public:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		Job job {buffer, size_dw, queue, std::move(then), NowSecShadow()};
 		job.trace = trace;
+		job.va    = Shadow::Instance().VaDeferredNow(); // on the guest's thread, as it submits
 		if (m_acb_thread && buffer != nullptr && IsGuestComputeQueue(queue)) {
 			job.gate = m_acb_gate.EnqueueCompute();
 			m_acb_jobs.push_back(std::move(job));
@@ -7618,6 +7746,7 @@ private:
 		double          enqueued;
 		uint64_t        gate  = 0; // m_acb_gate's stamp, with the ACB thread: compute buffers and Kyty's own submissions
 		uint64_t        trace = 0; // SubmitTrace's id
+		uint64_t        va    = 0; // KYTY_NATIVE_GPU_VA_DEFER: the latest deferred page-table point when the guest submitted it
 	};
 	// What runs once a buffer is done.
 	struct Done {
@@ -7937,6 +8066,8 @@ private:
 			uint64_t outer;
 			~TraceScope() { t_trace_job = outer; }
 		} trace_scope {std::exchange(t_trace_job, job.trace)};
+		Shadow::Instance().NoteJobVa(job.va, !IsGuestComputeQueue(job.queue));
+		const VaJobScope va_scope;
 		auto done      = std::make_shared<Done>();
 		done->trace    = job.trace;
 		done->then     = std::move(job.then);
@@ -8100,6 +8231,8 @@ private:
 	}
 
 	AcbReady TranslateAcbJob(Job& job) {
+		Shadow::Instance().NoteJobVa(job.va, false);
+		const VaJobScope va_scope;
 		const double now = NowSecShadow();
 		auto         done = std::make_shared<Done>();
 		done->trace       = job.trace;
@@ -9060,19 +9193,31 @@ private:
 				}();
 				static uint64_t  reports  = 0;
 				static uint32_t  no_scan  = 0;
-				if (LodStatsHw::Instance().On()) {
+				static const bool diag = EnvOn("KYTY_LOD_DIAG");
+				static std::atomic<uint64_t> requests{0}, hw_ok{0}, hw_fail{0}, fallback{0};
+				const uint64_t request = diag ? requests.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+				const bool log = diag && (request <= 16 || request % 256 == 0);
+				if (log) std::fprintf(stderr, "[lod-diag] tracker request=%llu bytes=%u hw_ready=%d\n",
+					static_cast<unsigned long long>(request), p.size, LodStatsHw::Instance().LodReady());
+				if (LodStatsHw::Instance().LodReady()) {
 					// The reporter counted every sample since the previous report; it writes the header
 					// and the records itself and resets the counters, as the PS5's ME does for the packet.
 					static uint32_t failed = 0;
 					const int       r      = LodStatsHw::Instance().Report(p.addr, p.size);
 					if (r == 0) {
+						if (diag) hw_ok.fetch_add(1, std::memory_order_relaxed);
+						if (log) std::fprintf(stderr, "[lod-diag] hardware success total=%llu\n", static_cast<unsigned long long>(hw_ok.load()));
 						break;
 					}
+					if (diag) hw_fail.fetch_add(1, std::memory_order_relaxed);
 					if (failed++ < 8) {
 						std::fprintf(stderr, "LOD stats: hardware report at 0x%016llx failed: %s\n",
 						             static_cast<unsigned long long>(p.addr), std::strerror(-r));
 					}
 				}
+				if (diag) fallback.fetch_add(1, std::memory_order_relaxed);
+				if (log) std::fprintf(stderr, "[lod-diag] fallback total=%llu hw_fail=%llu\n",
+					static_cast<unsigned long long>(fallback.load()), static_cast<unsigned long long>(hw_fail.load()));
 				std::bitset<256> banks;
 				if (mode == LodStatsMode::Usage && TakeLodStatsBanks(p.addr, banks)) {
 					const uint32_t used = WriteLodUsageReport(reinterpret_cast<void*>(p.addr), p.size, banks);

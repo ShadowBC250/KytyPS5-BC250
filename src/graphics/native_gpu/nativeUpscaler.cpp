@@ -57,6 +57,9 @@ namespace {
 using Libs::Graphics::ShaderTextureResource;
 namespace Prospero = Libs::Graphics::Prospero;
 bool CalibratedHlxFlags(uint32_t* flags); // (taa_static_v1 calibration; defined with it)
+bool CompositeRouteWanted();               // (the startup-preset composite route; defined with TakeComposite's helpers)
+thread_local bool       t_blocking_reads = false; // a thread that may wait for GemBacking's lock (never the translator)
+thread_local bool       t_no_retry       = false; // one attempt only (the calibration snapshot's size-halving reads on the translator)
 
 // ---- Guest reads (same bounded reader as the verified FSR3 host capture) ----------------------
 bool Read(uint64_t va, void* dst, size_t n) {
@@ -273,7 +276,13 @@ bool StallWanted() {
 }
  // HLX output -> the title's output at another size (scale4_a0.s; up to 0x1000 bytes)
 constexpr uint64_t kTransparentUi = 0x18000; // linear 32x32 RGBA16F; Astro UI alpha is transmittance
+// upscale_composite table_bicubic_v1 (GTA VI): kSlots private {table (64 bytes), constants (256 bytes)}, 320 bytes each
+constexpr uint64_t kCompositeWideTables = 0x1A000;
+constexpr uint64_t kCompositeWideBytes  = 320;
 constexpr uint64_t kControlSize  = 0x20000;
+// (2026-11-28) Early guides: the TAA pass's depth/motion copies into HLX's regions, two 64-byte tables per slot.
+constexpr uint64_t kEarlyTables  = 0xB000;
+static_assert(kTables + kSlots * kTablesPerSlot * 64u <= kEarlyTables && kEarlyTables + kSlots * 128u <= kFlags);
 
 struct Region {
 	uint64_t offset = 0, bytes = 0;
@@ -305,6 +314,7 @@ uint32_t BytesPerElement(uint32_t format) {
 		case 22: return 4; // 32_FLOAT
 		case 29: return 4; // 16_16_FLOAT
 		case 36: return 4; // 11_11_10_FLOAT (HLX: R11G11B10_FLOAT; Marvel's Wolverine's scene colour)
+		case 50: return 4; // 2_10_10_10_UNORM (GTA VI's display-referred composite scene; copy4 converts it into an RGBA16F region)
 		case 71: return 8; // 16_16_16_16_FLOAT
 		default: return 0; // deliberately narrow: each additional encoding needs its own check
 	}
@@ -530,6 +540,7 @@ bool ConnectHlx(uint64_t total) {
 	l.flags = 0x1u | 0x8u | 0x10u | 0x40u;
 	if (Prof().taa && Prof().taa_hlx_flags != 0) l.flags = Prof().taa_hlx_flags; // (the TAA title's depth / HDR conventions)
 	CalibratedHlxFlags(&l.flags); // (a calibrated static TAA: its measured depth convention)
+	if (Prof().taa_composite_ldr && CompositeRouteWanted()) l.flags &= ~(0x1u | 0x20u); // (display-referred scene: no HDR, no auto exposure)
 	if (const char* f = std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS")) l.flags = static_cast<uint32_t>(std::strtoul(f, nullptr, 0));
 	for (unsigned k = 0; k < 6; k++) {
 		const auto& r = g_dev.region[kHlxOrder[k]];
@@ -1191,6 +1202,12 @@ struct FgState {
 std::atomic<uint64_t> g_fg_translated {0};
 
 bool Calibrating(); // (taa_static_v1: the title's TAA is still being calibrated; defined with the calibration below)
+// Guide / calibration planes hold at most this many lines: the profile's (GTA VI 1080, full resolution for the
+// image-measured jitter) while calibrating; 720 for frame generation (its factor-2 path, tested on DeS and Wolverine;
+// GTA VI's full-resolution guides gave speckled generated frames, 11-27). The buffer is sized for the larger.
+inline uint32_t GuideLines() {
+	return Calibrating() ? Prof().taa_guide_lines : std::min<uint32_t>(720u, Prof().taa_guide_lines);
+}
 // Frame generation for the presenter: on, not paused, and (a statically discovered TAA) calibrated.
 bool FgWanted() {
 	return g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Off) &&
@@ -1210,8 +1227,9 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 	// Planes are 1/factor of the render size with factor = ceil(height / 720): never more than 720 lines, and
 	// never wider than 720 lines at the largest render size's aspect (a margin for the rounding up).
 	const uint32_t rw = std::clamp<uint32_t>(render_w, 64, 8192), rh = std::clamp<uint32_t>(render_h, 64, 8192);
-	g_fg.cap_h       = std::min<uint32_t>(rh, 720);
-	g_fg.cap_w       = std::min<uint32_t>(rw, static_cast<uint32_t>((720ull * rw + rh - 1) / rh) + 2);
+	const uint32_t lines = GuideLines(); // (720; GTA VI 1080 while calibrating: full-resolution planes for the image-measured jitter)
+	g_fg.cap_h       = std::min<uint32_t>(rh, lines);
+	g_fg.cap_w       = std::min<uint32_t>(rw, static_cast<uint32_t>((static_cast<uint64_t>(lines) * rw + rh - 1) / rh) + 2);
 	g_fg.pitch       = ((g_fg.cap_w * 4u + 255u) & ~255u) / 4u;
 	g_fg.plane_bytes = (static_cast<uint64_t>(g_fg.pitch) * g_fg.cap_h * 4u + 0xffffu) & ~0xffffull;
 	// The HUD-less slots (titles whose profile names their UI composite): output-sized, 4 bytes a pixel, pitch = width.
@@ -1317,7 +1335,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 		return;
 	}
 	const uint32_t w = s.dims[kDepth][0], h = s.dims[kDepth][1];
-	const uint32_t fit_factor = std::max<uint32_t>(1, (h + 719) / 720);
+	const uint32_t fit_factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
 	if ((w + fit_factor - 1) / fit_factor > g_fg.cap_w || (h + fit_factor - 1) / fit_factor > g_fg.cap_h || s.dims[kMotion] != s.dims[kDepth] ||
 	    table + 2 > kTablesPerSlot) {
 		static std::atomic<unsigned> told {0};
@@ -1366,7 +1384,7 @@ void FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	if (k < 0) {
 		return;
 	}
-	const uint32_t factor = std::max<uint32_t>(1, (h + 719) / 720);
+	const uint32_t factor = std::max<uint32_t>(1, (h + GuideLines() - 1) / GuideLines());
 	const uint32_t ow = (w + factor - 1) / factor, oh = (h + factor - 1) / factor;
 	const uint64_t depth_off = static_cast<uint64_t>(g_fg.planes) * k * g_fg.plane_bytes, motion_off = depth_off + g_fg.plane_bytes;
 	// Table (two slots): depth T#, motion T#, then a V# over each plane (4-byte elements, untyped stores).
@@ -1468,8 +1486,9 @@ bool   ReadPath(const uint32_t* ud, uint32_t have, const TitleProfile::Path& pat
 struct CalResult {
 	bool               jitter_buffer = false;
 	TitleProfile::Path jitter_path;
-	uint32_t           jitter_dword = 0;
+	uint32_t           jitter_dword = 0, jitter_dword_y = 1;
 	Cal::JitterUnits   jitter_units = Cal::JitterUnits::Uv;
+	double             jitter_kx = 0, jitter_ky = 0; // image-measured: render pixels per constant unit, sign included (0: units)
 	bool               exposure_none = true, exposure_buffer = false;
 	TitleProfile::Path exposure_path;
 	uint32_t           exposure_dword = 0;
@@ -1488,6 +1507,9 @@ std::optional<bool>                                  g_cal_depth;
 uint32_t                                             g_cal_rw = 0, g_cal_rh = 0;
 uint64_t                                             g_cal_fed = 0;
 std::atomic<uint64_t>                                g_cal_snap_failures {0}, g_cal_ratio_rejects {0};
+std::map<uint64_t, Cal::Shift>                       g_cal_shifts;     // TAA invocation -> its content displacement from the previous one (static pixels)
+std::vector<Cal::JitterFit>                          g_cal_fits;       // the image-measured jitter's best candidates (last verdict)
+size_t                                               g_cal_fit_pairs = 0; // the static frame pairs that fit used
 
 std::string CalPath() {
 	const TitleProfile& P = Prof();
@@ -1546,7 +1568,11 @@ void CalPersist() {
 		return std::string(b);
 	}();
 	j["jitter"] = {{"block", g_cal.jitter_buffer ? "buffer" : "table"}, {"path", PathJson(g_cal.jitter_path)},
-	               {"dword", g_cal.jitter_dword}, {"units", UnitsName(g_cal.jitter_units)}};
+	               {"dword", g_cal.jitter_dword}, {"units", UnitsName(g_cal.jitter_units)}, {"dword_y", g_cal.jitter_dword_y}};
+	if (g_cal.jitter_kx != 0) {
+		j["jitter"]["method"] = "image_shift";
+		j["jitter"]["scale"]  = {g_cal.jitter_kx, g_cal.jitter_ky};
+	}
 	if (g_cal.exposure_none) {
 		j["exposure"] = nullptr;
 	} else {
@@ -1582,7 +1608,14 @@ bool CalLoad() {
 		return false;
 	}
 	r.jitter_dword  = static_cast<uint32_t>(d);
+	r.jitter_dword_y = JU64(JGet(ji, "dword_y"), &d) ? static_cast<uint32_t>(d) : r.jitter_dword + 1u;
 	r.jitter_buffer = JStr(JGet(ji, "block")) == "buffer";
+	if (const Json* sc = JGet(ji, "scale"); JStr(JGet(ji, "method")) == "image_shift" && sc != nullptr && sc->is_array() && sc->size() == 2) {
+		r.jitter_kx = JFloat(&(*sc)[0], 0.0f);
+		r.jitter_ky = JFloat(&(*sc)[1], 0.0f);
+	}
+	// A profile that wants the jitter measured from the image does not take an older, constant-only calibration.
+	if (P.taa_jitter_from_image && (r.jitter_kx == 0 || r.jitter_ky == 0)) return false;
 	const Json* ex  = JGet(&j, "exposure");
 	r.exposure_none = ex == nullptr || ex->is_null();
 	if (!r.exposure_none) {
@@ -1604,10 +1637,11 @@ void CalLog(const char* how) {
 	if (!g_cal.exposure_none) {
 		std::snprintf(ex, sizeof(ex), "{\"block\":\"%s\",\"dword\":%u}", g_cal.exposure_buffer ? "buffer" : "table", g_cal.exposure_dword);
 	}
-	LogJson("{\"event\":\"taa_calibration\",\"how\":\"%s\",\"jitter\":{\"block\":\"%s\",\"dword\":%u,\"units\":\"%s\"},"
-	        "\"exposure\":%s,\"motion_vectors\":{\"sx\":%d,\"sy\":%d,\"units\":\"%s\"},\"depth_inverted\":%d,\"frames\":%zu}",
-	        how, g_cal.jitter_buffer ? "buffer" : "table", g_cal.jitter_dword, UnitsName(g_cal.jitter_units), g_cal.exposure_none ? "null" : ex,
-	        g_cal.mv.sx, g_cal.mv.sy, UnitsName(g_cal.mv.units), g_cal.depth_inverted ? 1 : 0, g_cal_snaps.size());
+	LogJson("{\"event\":\"taa_calibration\",\"how\":\"%s\",\"jitter\":{\"block\":\"%s\",\"path\":\"%s\",\"dword\":%u,\"dword_y\":%u,\"units\":\"%s\",\"scale\":[%.6g,%.6g]},"
+	        "\"exposure\":%s,\"motion_vectors\":{\"sx\":%d,\"sy\":%d,\"units\":\"%s\"},\"depth_inverted\":%d,\"frames\":%zu,\"shifts\":%zu}",
+	        how, g_cal.jitter_buffer ? "buffer" : "table", PathJson(g_cal.jitter_path).dump().c_str(), g_cal.jitter_dword, g_cal.jitter_dword_y,
+	        UnitsName(g_cal.jitter_units), g_cal.jitter_kx, g_cal.jitter_ky, g_cal.exposure_none ? "null" : ex,
+	        g_cal.mv.sx, g_cal.mv.sy, UnitsName(g_cal.mv.units), g_cal.depth_inverted ? 1 : 0, g_cal_snaps.size(), g_cal_shifts.size());
 }
 
 bool Calibrating() {
@@ -1645,16 +1679,24 @@ bool CalibratedHlxFlags(uint32_t* flags) {
 // TaaCapture, while calibrating: this invocation's constants (fixed-size blocks; a frame whose reads fail is skipped).
 void CalSnapshot(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, uint32_t rh) {
 	const TitleProfile&             P = Prof();
+	// On the translator: one lock attempt per read, as before (its size-halving retries would each wait 1.5 ms: GTA VI
+	// 11-27 went to 51 ms per frame). The snapshot thread (t_blocking_reads) waits for the lock instead.
+	struct NoRetry {
+		bool prev = t_no_retry;
+		NoRetry() { t_no_retry = !t_blocking_reads; }
+		~NoRetry() { t_no_retry = prev; }
+	} no_retry;
 	std::vector<std::vector<float>> blocks;
 	// Fixed-size blocks; what cannot be read stays zero (a table ending before 1 KiB, a buffer smaller than 256 bytes):
 	// zeros never pass as jitter or exposure. A frame where nothing could be read is skipped.
 	bool any = false;
 	for (const auto& path: P.taa_cal_buffers) {
-		std::vector<float> b(kCalBufferBytes / 4, 0.0f);
+		const size_t       cap = P.taa_cal_buffer_bytes; // (profile constants.buffer_bytes; 2 KiB unless it says more)
+		std::vector<float> b(cap / 4, P.taa_jitter_from_image ? NAN : 0.0f);
 		uint32_t           v[4] {};
 		if (ReadPath(ud, have, path, v, 16)) {
 			const uint64_t base = static_cast<uint64_t>(v[0]) | (static_cast<uint64_t>(v[1] & 0xffffu) << 32u);
-			size_t         n    = std::min<size_t>(kCalBufferBytes, v[2] >= 16 ? v[2] : kCalBufferBytes);
+			size_t         n    = std::min<size_t>(cap, v[2] >= 16 ? v[2] : cap);
 			for (; base >= 0x10000 && n >= 16; n /= 2) {
 				if (TryRead(base, b.data(), n) == n) {
 					any = true;
@@ -1665,7 +1707,7 @@ void CalSnapshot(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, ui
 		blocks.push_back(std::move(b));
 	}
 	for (const auto& path: P.taa_cal_tables) {
-		std::vector<float> b(kCalTableBytes / 4, 0.0f);
+		std::vector<float> b(kCalTableBytes / 4, P.taa_jitter_from_image ? NAN : 0.0f);
 		uint64_t           at = 0;
 		if (ResolvePath(ud, have, path, &at)) {
 			for (size_t n = kCalTableBytes; n >= 64; n /= 2) {
@@ -1687,6 +1729,47 @@ void CalSnapshot(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, ui
 	g_cal_rh        = rh;
 	while (g_cal_snaps.size() > 96) g_cal_snaps.erase(g_cal_snaps.begin());
 }
+// The snapshot thread: CalSnapshot with reads that wait for GemBacking's lock (t_blocking_reads), so a busy lock does not
+// lose the frame's constants (GTA VI 11-27: 40 % of the translator's snapshots failed). The user data are copied.
+void CalSnapshotAsync(uint64_t id, const uint32_t* ud, uint32_t have, uint32_t rw, uint32_t rh) {
+	struct Job {
+		uint64_t                 id = 0;
+		std::array<uint32_t, 16> ud {};
+		uint32_t                 have = 0, rw = 0, rh = 0;
+	};
+	static std::mutex              m;
+	static std::condition_variable cv;
+	static std::deque<Job>         jobs;
+	static std::once_flag          start;
+	std::call_once(start, [] {
+		std::thread([] {
+			t_blocking_reads = true;
+			for (;;) {
+				Job j;
+				{
+					std::unique_lock lock(m);
+					cv.wait(lock, [] { return !jobs.empty(); });
+					j = jobs.back(); // the newest frame: its constants are still the ones it used (older ones are skipped)
+					jobs.clear();
+				}
+				if (g_cal_state.load(std::memory_order_acquire) != 1) continue;
+				CalSnapshot(j.id, j.ud.data(), j.have, j.rw, j.rh);
+			}
+		}).detach();
+	});
+	Job j;
+	j.id = id;
+	std::memcpy(j.ud.data(), ud, sizeof(uint32_t) * 16);
+	j.have = have & 0xffffu;
+	j.rw   = rw;
+	j.rh   = rh;
+	{
+		std::lock_guard lock(m);
+		if (jobs.size() > 8) jobs.pop_front(); // (behind: the oldest goes)
+		jobs.push_back(j);
+	}
+	cv.notify_one();
+}
 float HalfToFloat(uint16_t h) {
 	const uint32_t sign = (h >> 15u) & 1u, e = (h >> 10u) & 0x1fu, m = h & 0x3ffu;
 	float          v;
@@ -1706,6 +1789,47 @@ void CalVerdict() {
 		}
 	}
 	const auto jitter   = Cal::FindJitter(frames, g_cal_rw, g_cal_rh);
+	// (jitter_from_image) the constant pair whose change is the measured content displacement on static pixels
+	std::optional<Cal::JitterFit> fit;
+	if (Prof().taa_jitter_from_image && (g_cal_fed % 15) == 0) { // (every 15th fed frame: the fit copies the snapshots)
+		std::vector<std::vector<std::vector<float>>> cur, prev;
+		std::vector<Cal::Shift>                      sh;
+		uint64_t last = 0;
+		for (const auto& [id, snap]: g_cal_snaps) {
+			if (last != 0 && id > last && id - last <= 4) {
+				Cal::Shift sum;
+				bool       all = true;
+				for (uint64_t k = last + 1; k <= id && all; k++) {
+					const auto s = g_cal_shifts.find(k);
+					all = s != g_cal_shifts.end();
+					if (all) {
+						sum.dx += s->second.dx;
+						sum.dy += s->second.dy;
+						sum.n = std::max(sum.n, s->second.n);
+					}
+				}
+				if (all) {
+					cur.push_back(snap);
+					prev.push_back(g_cal_snaps[last]);
+					sh.push_back(sum);
+				}
+			}
+			last = id;
+		}
+		g_cal_fits = Cal::FitJitter(cur, prev, sh, g_cal_rw, g_cal_rh);
+		g_cal_fit_pairs = sh.size();
+		if ((g_cal_fed % 60) == 0) {
+			std::string top;
+			for (const auto& f: g_cal_fits) {
+				char b[320];
+				std::snprintf(b, sizeof(b), "%s{\"block\":%u,\"dword\":[%u,%u],\"k\":[%.4g,%.4g],\"fit\":[%.4g,%.4g],\"r\":[%.4f,%.4f],\"max\":[%.3g,%.3g],\"pairs\":%d}",
+				              top.empty() ? "" : ",", f.block, f.dword_x, f.dword_y, f.kx, f.ky, f.fit_kx, f.fit_ky, f.rx, f.ry, f.max_x, f.max_y, f.pairs);
+				top += b;
+			}
+			LogJson("{\"event\":\"taa_calibration\",\"how\":\"jitter_from_image\",\"static_pairs\":%zu,\"usable\":%zu,\"candidates\":[%s]}", g_cal_shifts.size(),
+			        sh.size(), top.c_str());
+		}
+	}
 	const auto exposure = Cal::FindExposure(ratio, frames);
 	const auto vectors  = g_cal_votes.Verdict();
 	if ((g_cal_fed % 120) == 0) {
@@ -1715,12 +1839,37 @@ void CalVerdict() {
 		        static_cast<unsigned long long>(g_cal_ratio_rejects.load()), jitter ? 1 : 0, exposure ? 1 : 0, g_cal_votes.pairs,
 		        g_cal_votes.decisive, g_cal_depth ? 1 : 0);
 	}
-	if (frames.size() < 32 || !jitter || !exposure || !vectors || !g_cal_depth) return;
+	// The measured displacement (r >= 0.9 both axes, 16+ frame pairs, a unit that fits), ahead of the runner-up, and the
+	// same constant pair three evaluations running (GTA VI 11-27: r 0.93..0.98 window to window, the same dwords each time).
+	if (Prof().taa_jitter_from_image && (g_cal_fed % 15) == 0) {
+		static uint64_t  stable_key = ~0ull;
+		static int       stable_n   = 0;
+		const bool good = !g_cal_fits.empty() && g_cal_fits[0].Score() >= 0.9 && g_cal_fits[0].pairs >= 16 &&
+		                  (g_cal_fits.size() < 2 || g_cal_fits[1].Score() < g_cal_fits[0].Score() - 0.05);
+		const uint64_t key = good ? (static_cast<uint64_t>(g_cal_fits[0].block) << 40u) | (static_cast<uint64_t>(g_cal_fits[0].dword_x) << 20u) |
+		                                g_cal_fits[0].dword_y
+		                          : ~0ull;
+		stable_n   = good && key == stable_key ? stable_n + 1 : (good ? 1 : 0);
+		stable_key = key;
+		if (stable_n >= 3) fit = g_cal_fits[0];
+	}
+	if (frames.size() < 32 || !(Prof().taa_jitter_from_image ? fit.has_value() : jitter.has_value()) || !exposure || !vectors || !g_cal_depth) return;
 	CalResult r;
-	r.jitter_buffer   = BlockIsBuffer(jitter->source);
-	r.jitter_path     = BlockPath(jitter->source);
-	r.jitter_dword    = jitter->dword;
-	r.jitter_units    = jitter->units;
+	if (fit) {
+		r.jitter_buffer  = BlockIsBuffer(fit->block);
+		r.jitter_path    = BlockPath(fit->block);
+		r.jitter_dword   = fit->dword_x;
+		r.jitter_dword_y = fit->dword_y;
+		r.jitter_units   = Cal::JitterUnits::Pixels;
+		r.jitter_kx      = fit->kx;
+		r.jitter_ky      = fit->ky;
+	} else {
+		r.jitter_buffer   = BlockIsBuffer(jitter->source);
+		r.jitter_path     = BlockPath(jitter->source);
+		r.jitter_dword    = jitter->dword;
+		r.jitter_dword_y  = jitter->dword + 1u;
+		r.jitter_units    = jitter->units;
+	}
 	r.exposure_none   = exposure->none;
 	if (!exposure->none) {
 		r.exposure_buffer = BlockIsBuffer(exposure->source);
@@ -1792,6 +1941,21 @@ void CalFeed(int k) {
 	}
 	while (g_cal_ratio.size() > 96) g_cal_ratio.erase(g_cal_ratio.begin());
 	if (!g_cal_depth && depth) g_cal_depth = depth;
+	if (Prof().taa_jitter_from_image && g_cal_prev_id != 0 && g_cal_prev_id + 1 == f.seq && g_cal_prev_luma.size() == luma.size() && f.factor == 1) {
+		// With the vectors' convention known: the previous frame moved by them, the remainder is the jitter's change
+		// (the camera never quite stands still in GTA VI). Before: "no motion" = a hundredth of a render pixel.
+		std::optional<Cal::Shift> sh;
+		if (const auto conv = g_cal_votes.Verdict()) {
+			sh = Cal::CompensatedShift(g_cal_prev_luma.data(), luma.data(), mv.data(), cp.in_w, cp.in_h, pitch, f.factor,
+			                           conv->sx * conv->Ux(f.render_w) / f.factor, conv->sy * conv->Uy(f.render_h) / f.factor, 12.0);
+		} else {
+			sh = Cal::StaticShift(g_cal_prev_luma.data(), luma.data(), mv.data(), cp.in_w, cp.in_h, pitch, f.factor, 0.01f);
+		}
+		if (sh) {
+			g_cal_shifts[f.seq] = *sh;
+			while (g_cal_shifts.size() > 96) g_cal_shifts.erase(g_cal_shifts.begin());
+		}
+	}
 	if (g_cal_prev_id != 0 && g_cal_prev_id + 1 == f.seq && g_cal_prev_luma.size() == luma.size()) {
 		g_cal_votes.Add(Cal::ScorePair(g_cal_prev_luma.data(), luma.data(), mv.data(), cp.in_w, cp.in_h, pitch, f.factor, f.render_w,
 		                               f.render_h));
@@ -2695,6 +2859,8 @@ std::string Status() {
 		std::snprintf(line, sizeof(line), "%s stopped after an error; game FSR3 is running (%s)", hlx, size);
 	} else if (g_server_state.load() == -1 || g_dev.state.load() == -1) {
 		std::snprintf(line, sizeof(line), "%s could not start (see logs/hlx_server-*.log); game FSR3 is running", hlx);
+	} else if (Calibrating()) {
+		std::snprintf(line, sizeof(line), "%s: measuring this game's TAA (first run only, about a minute of play): game TAA meanwhile", hlx);
 	} else if (g_dev.state.load() != 2) {
 		std::snprintf(line, sizeof(line), "Starting %s (first start compiles shaders)...", hlx);
 	} else {
@@ -3060,13 +3226,92 @@ void CaptureHost(uint64_t pc, uint64_t host_frame, uint64_t packet) {
 namespace {
 // Guest reads on the translator thread: never wait for GemBacking's lock (its holder may wait on GPU work the
 // translator still owes). Busy lock: this frame keeps the title's TAA.
+// A capture's prefetched guest blocks (TaaCapture / TakeComposite on the translator thread): every TryRead inside one
+// is served from it, so a capture takes GemBacking's lock once or twice instead of once per descriptor.
+struct ReadBlock {
+	uint64_t va = 0;
+	uint32_t n  = 0;
+	uint8_t  data[1024];
+};
+struct ReadCache {
+	ReadBlock b[3];
+	unsigned  count = 0;
+};
+thread_local ReadCache* t_read_cache = nullptr;
+size_t TryRead(uint64_t va, void* dst, size_t n);
+struct ReadCacheScope {
+	ReadCache c;
+	ReadCache* prev = nullptr;
+	ReadCacheScope() : prev(t_read_cache) { t_read_cache = &c; }
+	~ReadCacheScope() { t_read_cache = prev; }
+	ReadCacheScope(const ReadCacheScope&) = delete;
+	ReadCacheScope& operator=(const ReadCacheScope&) = delete;
+	bool Add(uint64_t va, uint32_t n) {
+		if (n == 0 || n > sizeof(c.b[0].data) || c.count >= 3) return false;
+		ReadBlock& b = c.b[c.count];
+		if (TryRead(va, b.data, n) != n) return false;
+		b.va = va;
+		b.n  = n;
+		c.count++;
+		return true;
+	}
+};
 size_t TryRead(uint64_t va, void* dst, size_t n) {
 	if (va < 0x10000 || va > 0x7fffffffffffULL || n > 0x10000) return 0;
-	if (auto* gem = Libs::LibKernel::Memory::GetGemBacking(); gem != nullptr) {
-		if (gem->TryReadGuest(va, dst, n) == n) return n;
+	if (const ReadCache* c = t_read_cache) {
+		for (unsigned i = 0; i < c->count; i++) {
+			const ReadBlock& b = c->b[i];
+			if (va >= b.va && va + n <= b.va + b.n) {
+				std::memcpy(dst, b.data + (va - b.va), n);
+				return n;
+			}
+		}
 	}
+	if (t_blocking_reads) {
+		// (the calibration's snapshot thread) /proc/self/mem first: TTM's vm access, no GemBacking lock; then the lock
+		static const int memfd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+		if (memfd >= 0 && pread(memfd, dst, n, static_cast<off_t>(va)) == static_cast<ssize_t>(n)) return n;
+		return Read(va, dst, n) ? n : 0;
+	}
+	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
+	if (gem != nullptr && gem->TryReadGuest(va, dst, n) == n) return n;
 	iovec local {dst, n}, remote {reinterpret_cast<void*>(va), n};
-	return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n) ? n : 0;
+	if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n)) return n;
+	// (table_bicubic_v1) GPU memory while GemBacking's lock is busy: /proc/self/mem reads through the mapping's own vm
+	// access (TTM: page by page, under the buffer's reservation only), without that lock; unmapped memory is an error.
+	if (Prof().taa_composite_table && std::getenv("KYTY_UPSCALER_PROCMEM") != nullptr) { // (diagnostic: slow on the translator)
+		static const int memfd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+		static std::atomic<uint64_t> served {0}, failed {0};
+		if (memfd >= 0 && pread(memfd, dst, n, static_cast<off_t>(va)) == static_cast<ssize_t>(n)) {
+			const uint64_t s = served.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (s == 1 || s % 50000 == 0) LogJson("{\"event\":\"guest_read_procmem\",\"served\":%llu,\"failed\":%llu}", static_cast<unsigned long long>(s),
+			                                      static_cast<unsigned long long>(failed.load()));
+			return n;
+		}
+		if (memfd >= 0 && failed.fetch_add(1, std::memory_order_relaxed) == 0) {
+			LogJson("{\"event\":\"guest_read_procmem\",\"first_failure_errno\":%d,\"va\":\"0x%llx\",\"bytes\":%zu}", errno, static_cast<unsigned long long>(va), n);
+		}
+	}
+	// GPU memory while GemBacking's lock is held (GTA VI's streaming holds it much of the time: 60 % of its TAA
+	// captures lost a read, and the frame then kept the title's TAA): retry for a bounded while. Bounded, never a
+	// wait: the holder may be waiting on GPU work this thread still owes.
+	if (gem != nullptr && !t_no_retry) {
+		static std::atomic<uint64_t> retried {0}, recovered {0};
+		retried.fetch_add(1, std::memory_order_relaxed);
+		const double deadline = MonoSec() + 1.5e-3;
+		do {
+			for (int i = 0; i < 64; ++i) __builtin_ia32_pause();
+			if (gem->TryReadGuest(va, dst, n) == n) {
+				const uint64_t r = recovered.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (r == 1 || r % 20000 == 0) {
+					LogJson("{\"event\":\"guest_read_retry\",\"retried\":%llu,\"recovered\":%llu}",
+					        static_cast<unsigned long long>(retried.load()), static_cast<unsigned long long>(r));
+				}
+				return n;
+			}
+		} while (MonoSec() < deadline);
+	}
+	return 0;
 }
 // Address of the value at the end of `path`: ud pair -> pointer loads -> final offset (48-bit addresses).
 bool ResolvePath(const uint32_t* ud, uint32_t have, const TitleProfile::Path& path, uint64_t* out) {
@@ -3128,7 +3373,26 @@ uint64_t                   g_consumer_out_at = 0;
 bool                       g_consumer_out_valid = false;
 std::map<uint64_t, bool>   g_consumer_shaders; // under g_taa_mutex
 double                    g_composite_time = 0;
+uint64_t                  g_early_guides    = 0; // the TAA invocation whose depth/motion HLX's regions hold, under g_mutex
+// KYTY_HLX_EARLY_GUIDES=0: the composite copies depth and motion itself, as before (the title has reused them by then).
+bool EarlyGuidesWanted() {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_HLX_EARLY_GUIDES");
+		return e == nullptr || e[0] != '0';
+	}();
+	return v;
+}
+uint64_t                  g_composite_armed = 0; // the TAA invocation the composite route replaced (its composite takes it), under g_mutex
 uint64_t                  g_deferred_taa_sequence = 0;
+// KYTY_UPSCALER_COMPOSITE_KEEP_TAA=1 (table_bicubic_v1): the title's TAA keeps running and cleans its own noise (dithered
+// transparency, screen-space effects); HLX upscales its resolved, post-processed image at the composite with no jitter.
+bool CompositeKeepsTaa() {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_UPSCALER_COMPOSITE_KEEP_TAA");
+		return e != nullptr && e[0] == '1';
+	}();
+	return v && Prof().taa_composite_table;
+}
 bool CompositeRouteWanted() {
 	return Prof().taa_startup_presets && Prof().taa_composite_hash != 0 && g_level.load() > 0 && GetMode() == Mode::Hlx;
 }
@@ -3139,6 +3403,47 @@ void SetField(Snapshot& s, unsigned o, T v) {
 } // namespace
 
 namespace {
+std::array<std::atomic<uint64_t>, 9> g_taa_diag {}; // [6] inputs reused, [7] jitter predicted, [8] composite reused
+// table_bicubic_v1: the last TAA invocation whose four descriptors were read (under g_mutex), and the jitter history.
+Resource        g_taa_good[4];
+bool            g_taa_good_valid = false;
+double          g_taa_good_time  = 0;
+struct JitterSample {
+	uint64_t index = ~0ull;
+	float    x = 0, y = 0;
+};
+std::array<JitterSample, 128> g_jitter_ring {};
+std::mutex                    g_jitter_mutex;
+// Records this invocation's jitter, or (unread) predicts it: the title's sequence repeats with a period P (Halton-like,
+// exact floats), found from the last 2P invocations. Returns whether `j` holds a value.
+bool JitterRecordOrPredict(uint64_t index, bool have, float* j) {
+	std::lock_guard lock(g_jitter_mutex);
+	auto at = [&](uint64_t i) -> const JitterSample* {
+		const JitterSample& e = g_jitter_ring[i % g_jitter_ring.size()];
+		return e.index == i ? &e : nullptr;
+	};
+	if (have) {
+		g_jitter_ring[index % g_jitter_ring.size()] = {index, j[0], j[1]};
+		return true;
+	}
+	for (uint64_t period = 2; period <= 32 && index >= 2 * period + 1; period++) {
+		bool ok = true;
+		for (uint64_t k = 1; k <= period && ok; k++) {
+			const JitterSample* a = at(index - k);
+			const JitterSample* b = at(index - k - period);
+			ok = a != nullptr && b != nullptr && a->x == b->x && a->y == b->y;
+		}
+		const JitterSample* p = ok ? at(index - period) : nullptr;
+		if (p != nullptr) {
+			j[0] = p->x;
+			j[1] = p->y;
+			g_jitter_ring[index % g_jitter_ring.size()] = {index, j[0], j[1]};
+			g_taa_diag[7].fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+	}
+	return false;
+}
 // Is the shader at `shader` the profile's TAA pass (its code hash, cached per address)?
 bool TaaShaderMatch(uint64_t shader) {
 	const TitleProfile& P = Prof();
@@ -3164,7 +3469,6 @@ bool TaaShaderMatch(uint64_t shader) {
 }
 // Where the TAA pass runs and how often it is captured, every 5 s while it appears (diagnostic): direct dispatches on the
 // graphics / compute rings, indirect ones, captures made, captures lost to an unreadable descriptor.
-std::array<std::atomic<uint64_t>, 6> g_taa_diag {};
 std::atomic<double>                  g_taa_diag_t {0.0};
 void TaaDiagLog() {
 	const double now = MonoSec(), last = g_taa_diag_t.load(std::memory_order_relaxed);
@@ -3172,10 +3476,12 @@ void TaaDiagLog() {
 	double expect = last;
 	if (!g_taa_diag_t.compare_exchange_strong(expect, now)) return;
 	LogJson("{\"event\":\"taa_dispatches\",\"direct_graphics\":%llu,\"direct_compute\":%llu,\"indirect_graphics\":%llu,"
-	        "\"indirect_compute\":%llu,\"captured\":%llu,\"read_failed\":%llu}",
+	        "\"indirect_compute\":%llu,\"captured\":%llu,\"read_failed\":%llu,\"inputs_reused\":%llu,\"jitter_predicted\":%llu,\"composite_reused\":%llu}",
 	        static_cast<unsigned long long>(g_taa_diag[0].load()), static_cast<unsigned long long>(g_taa_diag[1].load()),
 	        static_cast<unsigned long long>(g_taa_diag[2].load()), static_cast<unsigned long long>(g_taa_diag[3].load()),
-	        static_cast<unsigned long long>(g_taa_diag[4].load()), static_cast<unsigned long long>(g_taa_diag[5].load()));
+	        static_cast<unsigned long long>(g_taa_diag[4].load()), static_cast<unsigned long long>(g_taa_diag[5].load()),
+	        static_cast<unsigned long long>(g_taa_diag[6].load()), static_cast<unsigned long long>(g_taa_diag[7].load()),
+	        static_cast<unsigned long long>(g_taa_diag[8].load()));
 }
 } // namespace
 
@@ -3213,7 +3519,7 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 }
 bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib) {
 	const TitleProfile& P = Prof();
-	if (P.taa_hl_replay || P.taa_hl_hash == 0 || ps == 0 || !FgHudlessWanted()) return false;
+	if (P.taa_hl_replay || P.taa_hl_rgba8 || P.taa_hl_hash == 0 || ps == 0 || !FgHudlessWanted()) return false; // (rgba8: TakeComposite saves it)
 	{
 		std::lock_guard lock(g_hl_mutex);
 		auto it = g_hl_shaders.find(ps);
@@ -3314,6 +3620,7 @@ bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32
 		p[11] = 4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (20u << 12u) | (1u << 24u); // 32_UINT
 		p[12] = mirror_x ? 1u : 0u;
 		p[13] = encoded ? 1u : 0u;
+		p[14] = Prof().taa_hl_rgba8 ? 1u : 0u; // (fg_hudless.s: an 8_8_8_8 display)
 	}
 	const uint64_t code = g_dev.control.va + kCodeFgHudless, tva = g_dev.control.va + tab;
 	const uint32_t rsrc1 = ((16u / 4u) - 1u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u); // 16 VGPRs wave64, denorms, DX10_CLAMP, MEM_ORDERED
@@ -3667,6 +3974,43 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		EnsureTaaSettings();
 		g_title_state = 1;
 	});
+	// (table_bicubic_v1 titles) The TAA's descriptor table, and the calibrated jitter's block, read once each: every
+	// descriptor read below is then served from them (TryRead), not one GemBacking lock attempt per field.
+	const uint64_t taa_index = g_taa_diag[0].load(std::memory_order_relaxed) + g_taa_diag[1].load(std::memory_order_relaxed);
+	ReadCacheScope prefetch;
+	bool           prefetched = !P.taa_composite_table;
+	if (P.taa_composite_table && P.taa_color.Valid() && !P.taa_color.inline_ud && P.taa_color.ud + 1u < 32u &&
+	    ((ud_have >> P.taa_color.ud) & 3u) == 3u) {
+		const uint32_t u   = P.taa_color.ud;
+		const bool     cal = P.taa_calibrate && g_cal_state.load(std::memory_order_acquire) == 2;
+		uint32_t       need = 0;
+		auto first = [&](const TitleProfile::Path& q, uint32_t tail) {
+			if (q.Valid() && !q.inline_ud && q.ud == u && !q.offs.empty()) need = std::max(need, q.offs[0] + (q.offs.size() == 1 ? tail : 8u));
+		};
+		first(P.taa_color, 32);
+		first(P.taa_depth, 32);
+		first(P.taa_motion, 32);
+		first(OutputPath(P), 32);
+		if (cal && !g_cal.jitter_buffer) first(g_cal.jitter_path, 8);
+		const uint64_t table = (static_cast<uint64_t>(ud[u]) | (static_cast<uint64_t>(ud[u + 1u]) << 32u)) & 0xffffffffffffull;
+		prefetched = need != 0 && need <= sizeof(ReadBlock::data) && prefetch.Add(table, (need + 15u) & ~15u);
+		const uint32_t jlo = std::min(g_cal.jitter_dword, g_cal.jitter_dword_y), jhi = std::max(g_cal.jitter_dword, g_cal.jitter_dword_y);
+		if (prefetched && cal && !g_cal.jitter_buffer && g_cal.jitter_path.ud == u && g_cal.jitter_path.offs.size() == 2) {
+			uint32_t two[2] {};
+			if (TryRead(table + g_cal.jitter_path.offs[0], two, 8) == 8) {
+				const uint64_t block = ((static_cast<uint64_t>(two[0]) | (static_cast<uint64_t>(two[1]) << 32u)) & 0xffffffffffffull) + g_cal.jitter_path.offs[1];
+				prefetch.Add(block + jlo * 4u, (jhi - jlo + 1u) * 4u);
+			}
+		} else if (prefetched && cal && g_cal.jitter_buffer) {
+			// a buffer descriptor (V#) at the path, the floats at its base: both into the cache
+			uint64_t vat = 0;
+			uint32_t vsharp[4] {};
+			if (ResolvePath(ud, ud_have, g_cal.jitter_path, &vat) && prefetch.Add(vat, 16) && TryRead(vat, vsharp, 16) == 16) {
+				const uint64_t base = static_cast<uint64_t>(vsharp[0]) | (static_cast<uint64_t>(vsharp[1] & 0xffffu) << 32u);
+				if (base >= 0x10000) prefetch.Add(base + jlo * 4u, (jhi - jlo + 1u) * 4u);
+			}
+		}
+	}
 	// KYTY_NATIVE_UPSCALER_LOG_SHADERS=1: the first captures list every image the pass reaches (its user data 0..7 inline,
 	// and the table at user data 12, slots 0..352), to assign a static route's roles (colour, depth, motion) from the data.
 	if (static std::atomic<int> table_logs {0}; std::getenv("KYTY_NATIVE_UPSCALER_LOG_SHADERS") != nullptr && [&] { const int n = table_logs.fetch_add(1); return n < 3 || (n % 2000 == 0 && n <= 20000); }()) {
@@ -3701,9 +4045,24 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		                  : slot[k] == kDepth && P.taa_depth_target ? DepthForTaa(s.res[kColor].t, &r.t, &at)
 		                                                          : ReadPath(ud, ud_have, *paths[k], r.t.fields, 32, &at);
 		if (!read) {
-			g_taa_busy.fetch_add(1);
-			g_taa_diag[5].fetch_add(1, std::memory_order_relaxed);
-			return;
+			// (table_bicubic_v1) A frame whose descriptors could not be read takes the last frame's: GTA VI's TAA reads
+			// the same render targets every frame; otherwise that frame would keep the title's TAA and the picture would
+			// alternate between it and HLX (seen 11-27: 25 % of frames, flicker). Only while they are recent.
+			bool reused = false;
+			if (P.taa_composite_table) {
+				std::lock_guard lock(g_mutex);
+				if (g_taa_good_valid && MonoSec() - g_taa_good_time < 0.5) {
+					for (unsigned q = 0; q < 4; q++) s.res[slot[q]] = g_taa_good[q];
+					reused = true;
+				}
+			}
+			if (!reused) {
+				g_taa_busy.fetch_add(1);
+				g_taa_diag[5].fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			g_taa_diag[6].fetch_add(1, std::memory_order_relaxed);
+			break;
 		}
 		r.handle  = at;
 		r.present = true;
@@ -3714,6 +4073,12 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 			NoteFailure(false, why);
 			return;
 		}
+	}
+	if (P.taa_composite_table && s.res[kColor].present && s.res[kDepth].present && s.res[kMotion].present && s.res[kOutput].present) {
+		std::lock_guard lock(g_mutex);
+		for (unsigned q = 0; q < 4; q++) g_taa_good[q] = s.res[slot[q]];
+		g_taa_good_valid = true;
+		g_taa_good_time  = MonoSec();
 	}
 	if (P.taa_out_consumer_hash != 0) {
 		// The scene image the consumer pass writes is this TAA's output (known once that pass ran once).
@@ -3779,14 +4144,28 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	}
 	if (calibrated) {
 		float j[2] {};
-		if (ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword, &j[0]) &&
-		    ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword + 1u, &j[1])) {
+		bool  have_j = ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword, &j[0]) &&
+		              ReadCalFloat(ud, ud_have, g_cal.jitter_buffer, g_cal.jitter_path, g_cal.jitter_dword_y, &j[1]);
+		if (P.taa_composite_table) have_j = JitterRecordOrPredict(taa_index, have_j, j);
+		if (have_j) {
 			const float ux = g_cal.jitter_units == Cal::JitterUnits::Uv ? static_cast<float>(rw)
 			                 : g_cal.jitter_units == Cal::JitterUnits::Ndc ? 0.5f * static_cast<float>(rw) : 1.0f;
 			const float uy = g_cal.jitter_units == Cal::JitterUnits::Uv ? static_cast<float>(rh)
 			                 : g_cal.jitter_units == Cal::JitterUnits::Ndc ? 0.5f * static_cast<float>(rh) : 1.0f;
 			jx = j[0] * ux;
 			jy = j[1] * uy;
+			if (g_cal.jitter_kx != 0 && g_cal.jitter_ky != 0) { // image-measured: FidelityFX jitter in render pixels
+				// (2026-11-28) The scale was measured at one render size (KYTY_HLX_JITTER_CAL_SIZE, default 1920x1080: GTA VI's
+				// calibration) and the constant is in NDC, so it grows with the render size: 2304x1296 needs 1.2x, 2560x1440 1.33x.
+				static const std::pair<double, double> cal = [] {
+					unsigned    w = 1920, hh = 1080;
+					const char* e = std::getenv("KYTY_HLX_JITTER_CAL_SIZE");
+					if (e != nullptr) std::sscanf(e, "%ux%u", &w, &hh);
+					return std::pair<double, double> {w ? static_cast<double>(w) : 1920.0, hh ? static_cast<double>(hh) : 1080.0};
+				}();
+				jx = static_cast<float>(j[0] * g_cal.jitter_kx * static_cast<double>(rw) / cal.first);
+				jy = static_cast<float>(j[1] * g_cal.jitter_ky * static_cast<double>(rh) / cal.second);
+			}
 		}
 		mvx = static_cast<float>(g_cal.mv.sx * g_cal.mv.Ux(rw));
 		mvy = static_cast<float>(g_cal.mv.sy * g_cal.mv.Uy(rh));
@@ -3829,7 +4208,11 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 	s.shader      = shader;
 	g_taa_diag[4].fetch_add(1, std::memory_order_relaxed);
 	if (Calibrating()) {
-		CalSnapshot(s.id, ud, ud_have, rw, rh); // (the same id its guide set gets: FgEmit's seq)
+		if (P.taa_composite_table) {
+			CalSnapshotAsync(s.id, ud, ud_have, rw, rh); // (its own thread: /proc/self/mem, then the lock; never the translator)
+		} else {
+			CalSnapshot(s.id, ud, ud_have, rw, rh); // (the same id its guide set gets: FgEmit's seq)
+		}
 	}
 	NoteInvocation(s);
 	if (CompositeRouteWanted() && rw == s.res[kOutput].t.Width5() + 1u && rh == s.res[kOutput].t.Height5() + 1u) {
@@ -3872,6 +4255,44 @@ void TaaCapture(uint64_t packet, uint64_t shader, const uint32_t* ud, uint32_t u
 		        static_cast<unsigned long long>(s.res[kColor].t.Base40()), static_cast<unsigned long long>(s.res[kDepth].t.Base40()),
 		        static_cast<unsigned long long>(s.res[kMotion].t.Base40()), static_cast<unsigned long long>(s.res[kOutput].t.Base40()),
 		        static_cast<unsigned long long>(g_taa_busy.load()));
+	}
+	// KYTY_UPSCALER_RES_SCAN=rva_lo:rva_hi (diagnostic, once at invocations 600 and 3000, its own thread): the main module's
+	// data between those RVAs, searched for the render size (u32 and float pairs) and 2/3, logged as RVAs with context.
+	if (static const char* scan = std::getenv("KYTY_UPSCALER_RES_SCAN"); scan != nullptr && (s.id == 600 || s.id == 3000)) {
+		const uint64_t lo = std::strtoull(scan, nullptr, 16), hi = std::strchr(scan, ':') ? std::strtoull(std::strchr(scan, ':') + 1, nullptr, 16) : 0;
+		const uint32_t sw = rw, sh = rh, id = static_cast<uint32_t>(s.id);
+		const uint64_t base = P.base;
+		std::thread([lo, hi, sw, sh, id, base] {
+			std::vector<uint8_t> buf(1u << 20);
+			const float fw = static_cast<float>(sw), fh = static_cast<float>(sh), third = 0.6666667f;
+			unsigned hits[3] {};
+			uint8_t tab[16] {};
+			const bool tab_ok = Read(base + 0x9ab8c20, tab, 16);
+			char tabhex[40] {};
+			for (int i = 0; i < 16; i++) std::snprintf(tabhex + i * 2, 3, "%02x", tab[i]);
+			LogJson("{\"event\":\"res_scan\",\"at\":%u,\"range\":[\"0x%llx\",\"0x%llx\"],\"render\":[%u,%u],\"table_0x9ab8c20\":\"%s\",\"read\":%d}", id,
+			        static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), sw, sh, tabhex, tab_ok ? 1 : 0);
+			for (uint64_t at = lo; at < hi; at += buf.size()) {
+				const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), hi - at));
+				iovec local {buf.data(), n}, remote {reinterpret_cast<void*>(base + at), n};
+				if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(n)) continue;
+				for (size_t o = 0; o + 8 <= n; o += 4) {
+					uint32_t a, b;
+					float    x, y;
+					std::memcpy(&a, &buf[o], 4); std::memcpy(&b, &buf[o + 4], 4);
+					std::memcpy(&x, &buf[o], 4); std::memcpy(&y, &buf[o + 4], 4);
+					int kind = (a == sw && b == sh) ? 0 : (x == fw && y == fh) ? 1 : (x == third) ? 2 : -1;
+					if (kind < 0 || hits[kind]++ >= 48) continue;
+					char ctx[136] {};
+					const size_t c0 = o >= 16 ? o - 16 : 0;
+					for (size_t k = 0; k < 48 && c0 + k < n; k++) std::snprintf(ctx + k * 2, 3, "%02x", buf[c0 + k]);
+					LogJson("{\"event\":\"res_scan_hit\",\"at\":%u,\"kind\":\"%s\",\"rva\":\"0x%llx\",\"context_from\":\"0x%llx\",\"bytes\":\"%s\"}", id,
+					        kind == 0 ? "u32_pair" : kind == 1 ? "f32_pair" : "f32_two_thirds", static_cast<unsigned long long>(at + o),
+					        static_cast<unsigned long long>(at + c0), ctx);
+				}
+			}
+			LogJson("{\"event\":\"res_scan_done\",\"at\":%u,\"u32_pairs\":%u,\"f32_pairs\":%u,\"two_thirds\":%u}", id, hits[0], hits[1], hits[2]);
+		}).detach();
 	}
 	if (P.taa_out_consumer_hash != 0) {
 		g_consumer_taa = std::make_shared<Snapshot>(s); // taken at the consumer pass (TaaCapture's consumer branch)
@@ -4023,14 +4444,25 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 	auto s = *it;
 	g_pending.erase(it);
 	const Mode mode = GetMode();
-	if (CompositeRouteWanted() && s->stage != 5) {
+	if (CompositeRouteWanted() && s->stage != 5 && !Calibrating()) {
 		// The game post-processes at render size. Leave an exposed, jittered scene
 		// there and do temporal reconstruction once, at the final scene/UI composite.
 		// This avoids reconstructing 4K and then shrinking it through the game's TAA target.
 		const auto& c = s->res[kColor].t;
 		const auto& o = s->res[kOutput].t;
 		const uint32_t w = s->Field<uint32_t>(0x6f8), h = s->Field<uint32_t>(0x6fc);
-		if (w != o.Width5() + 1u || h != o.Height5() + 1u || !RuntimeVerified() || !DeviceReady(*s)) return false;
+		// (Only while HLX can take the frame at the composite: a stopped or failed helper gives the title its TAA back, and so
+		// does a render size other than the preset's, which the composite would refuse: a startup patch that did not apply.)
+		const auto level = LevelSize(g_level.load());
+		if (w != o.Width5() + 1u || h != o.Height5() + 1u || w != level.first || h != level.second || !RuntimeVerified() ||
+		    !g_hlx_healthy.load() || g_hlx_retire.load() || !DeviceReady(*s)) {
+			static std::atomic<unsigned> told {0};
+			if (RuntimeVerified() && (w != level.first || h != level.second) && told.fetch_add(1) < 3) {
+				LogJson("{\"event\":\"composite_route_waits\",\"why\":\"render size is not the preset's\",\"render\":[%u,%u],\"preset\":[%u,%u]}", w, h,
+				        level.first, level.second);
+			}
+			return false;
+		}
 		const uint32_t slot = static_cast<uint32_t>(s->id % kSlots);
 		const uint64_t tab = kPassthroughTables + slot * 128u;
 		static_assert(kPassthroughTables + kSlots * 128u <= kControlSize);
@@ -4039,9 +4471,38 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		uint32_t bits = 0;
 		std::memcpy(&bits, &exposure, sizeof(bits));
 		*reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + tab + 64) = bits;
+		g_composite_armed = s->id; // (this frame's composite reconstructs with exactly these inputs)
+		// Early guides: depth and motion vectors are copied here, where the title's TAA reads them. By the final composite
+		// GTA VI has reused their memory for other targets; the composite points HLX and frame generation at these copies.
+		std::vector<uint32_t> early;
+		g_early_guides = 0;
+		if (EarlyGuidesWanted() && s->res[kDepth].present && s->res[kMotion].present && g_dev.region[kDepth].bytes != 0 &&
+		    g_dev.region[kMotion].bytes != 0) {
+			unsigned k = 0;
+			for (unsigned i: {kDepth, kMotion}) {
+				const uint64_t et   = kEarlyTables + (slot * 2u + k++) * 64u;
+				const uint64_t code = i == kDepth && Prof().taa_depth_linear ? kCodeCopy1Rz : CopyCode(g_dev.region[i].format);
+				WriteCopyTable(et, s->res[i].t, g_dev.hlx[i]);
+				EmitDispatch(early, code, et, g_dev.region[i], std::min(w, g_dev.region[i].w), std::min(h, g_dev.region[i].h), compute_ring);
+			}
+			g_early_guides = s->id;
+			static std::atomic<unsigned> told {0};
+			if (told.fetch_add(1) < 2) {
+				LogJson("{\"event\":\"early_guides\",\"invocation\":%llu,\"render\":[%u,%u]}", static_cast<unsigned long long>(s->id), w, h);
+			}
+		}
+		if (CompositeKeepsTaa()) { // the title's TAA runs; the composite upscales its result
+			if (early.empty()) return false;
+			out->id            = 0;
+			out->gate          = 0;
+			out->skip_dispatch = false;
+			out->before        = std::move(early);
+			return true;
+		}
 		out->id = 0; // a GPU-only replacement, no helper or FG boundary here
 		out->gate = 0;
 		out->skip_dispatch = true;
+		out->before = std::move(early);
 		Region region {};
 		EmitDispatch(out->before, kCodeCopy4Scale, tab, region, w, h, compute_ring);
 		return true;
@@ -4098,7 +4559,10 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		const auto& t = s->res[i].t;
 		return s->res[i].present && Plain2D(t) && r.bytes != 0 && s->dims[i][0] <= r.w && s->dims[i][1] <= r.h &&
 		       (static_cast<uint32_t>(t.Format()) == r.format ||
-		        (Prof().taa_raster && i == kMotion && static_cast<uint32_t>(t.Format()) == 71u && r.format == 29u));
+		        (Prof().taa_raster && i == kMotion && static_cast<uint32_t>(t.Format()) == 71u && r.format == 29u) ||
+		        // (a table_bicubic_v1 composite's scene, GTA VI's 2_10_10_10: copy4 converts it into the RGBA16F colour region)
+		        (s->stage == 5 && i == kColor && Prof().taa_composite_table && r.format == 71u &&
+		         static_cast<uint32_t>(t.Format()) == Prof().taa_composite_scene_format));
 	};
 	static constexpr unsigned kPack[] = {kColor, kDepth, kMotion, kReactive, kComposition, kOutput, kDilatedMotion, kDilatedDepth};
 	const uint32_t        slot    = static_cast<uint32_t>(s->id % kSlots);
@@ -4154,6 +4618,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 		g_last_output = (s->dims[kOutput][0] << 16u) | (s->dims[kOutput][1] & 0xffffu);
 		for (unsigned i: {kColor, kDepth, kMotion, kReactive, kComposition}) {
 			const uint64_t t = kTables + (slot * kTablesPerSlot + table++) * 64u;
+			if ((i == kDepth || i == kMotion) && s->res[i].t.Base40() == g_dev.hlx[i].Base40()) continue; // (early guides)
 			if (synthetic_mask(i)) { // cleared at the colour's extent
 				WriteCopyTable(t, g_dev.hlx[i], g_dev.hlx[i]);
 				EmitDispatch(out->before, kCodeClear1, t, g_dev.region[i], s->dims[kColor][0], s->dims[kColor][1], compute_ring);
@@ -4260,7 +4725,10 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
                    Boundary* out, uint64_t* replacement_ud) {
-	if (!CompositeRouteWanted() || !RuntimeVerified() || g_dev.state.load() != 2 || (ud_have & 3u) != 3u) return false;
+	const TitleProfile& P  = Prof();
+	const uint32_t      cu = P.taa_composite_table ? P.taa_composite_ud : 0u; // the user data pair the composite reads through
+	if (!CompositeRouteWanted() || !RuntimeVerified() || Calibrating() || g_dev.state.load() != 2 || cu + 1u >= 16u ||
+	    ((ud_have >> cu) & 3u) != 3u) return false;
 	static std::map<uint64_t, bool> shaders;
 	{
 		std::lock_guard lock(g_hl_mutex);
@@ -4268,35 +4736,98 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		if (it == shaders.end()) {
 			const uint64_t hash = CodeHash64(ps);
 			if (hash == 0) return false;
-			it = shaders.emplace(ps, hash == Prof().taa_composite_hash).first;
+			it = shaders.emplace(ps, hash == P.taa_composite_hash).first;
 		}
 		if (!it->second) return false;
 	}
+	auto reject = [](const char* why, float a, float b, uint32_t w, uint32_t h) {
+		static std::atomic<unsigned> noted {0};
+		if (noted.fetch_add(1) < 4) LogJson("{\"event\":\"composite_rejected\",\"why\":\"%s\",\"value\":[%.6g,%.6g],\"scene\":[%u,%u]}", why, a, b, w, h);
+		return false;
+	};
 	ShaderTextureResource scene {};
 	uint64_t scene_at = 0;
-	if (!ResolvePath(ud, ud_have, Prof().taa_composite_scene, &scene_at) || TryRead(scene_at, scene.fields, 32) != 32 ||
-	    !Plain2D(scene) || static_cast<uint32_t>(scene.Format()) != 71u) return false;
-	const uint32_t width = scene.Width5() + 1u, height = scene.Height5() + 1u;
-	const auto render = LevelSize(g_level.load());
-	if (width != render.first || height != render.second) return false;
-	const uint64_t root = (static_cast<uint64_t>(ud[0]) | (static_cast<uint64_t>(ud[1]) << 32u)) & 0xffffffffffffull;
+	const uint64_t root = (static_cast<uint64_t>(ud[cu]) | (static_cast<uint64_t>(ud[cu + 1u]) << 32u)) & 0xffffffffffffull;
+	// DeS (scene_ui_bicubic_v1): root -> {globals pointer, UI pointer}, globals[0..3] = source w, h, 1/w, 1/h.
+	// GTA VI (table_bicubic_v1): root = a table {scene T#, ..., constants pointer}, constants[0..1] = source w, h.
 	uint64_t pointers[2] {};
-	uint32_t globals[24] {};
-	if (TryRead(root, pointers, sizeof(pointers)) != sizeof(pointers) ||
-	    TryRead(pointers[0] & 0xffffffffffffull, globals, sizeof(globals)) != sizeof(globals)) return false;
-	float dimensions[4] {};
-	std::memcpy(dimensions, globals, sizeof(dimensions));
-	if (std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) {
-		static std::atomic<bool> noted {false};
-		if (!noted.exchange(true)) LogJson("{\"event\":\"composite_rejected\",\"why\":\"source dimensions\",\"value\":[%.6g,%.6g],\"scene\":[%u,%u]}",
-		                                   dimensions[0], dimensions[1], width, height);
+	uint32_t globals[64] {}, table_words[16] {};
+	uint64_t consts_va = 0;
+	if (P.taa_composite_table) {
+		// One locked read for the table (the scene T# is in it), one for the constants. A frame whose TAA the route already
+		// replaced must not lose its HLX frame to a busy lock (it would show the jittered scene): the last good reads
+		// stand in, while recent (the scene image and the constants' layout stay; only the dither's slice moves).
+		static std::mutex cache_mutex;
+		static bool       cache_valid = false;
+		static double     cache_time  = 0;
+		static ShaderTextureResource cache_scene {};
+		static uint64_t   cache_scene_at = 0;
+		static uint32_t   cache_table[16] {}, cache_consts[64] {};
+		ReadCacheScope    prefetch;
+		const uint32_t    tb = P.taa_composite_table_bytes, cb = P.taa_composite_consts_bytes;
+		bool ok = prefetch.Add(root, tb) && ResolvePath(ud, ud_have, P.taa_composite_scene, &scene_at) &&
+		          TryRead(scene_at, scene.fields, 32) == 32 && TryRead(root, table_words, tb) == tb;
+		if (ok) {
+			consts_va = (static_cast<uint64_t>(table_words[P.taa_composite_consts_ptr / 4u]) |
+			             (static_cast<uint64_t>(table_words[P.taa_composite_consts_ptr / 4u + 1u]) << 32u)) & 0xffffffffffffull;
+			ok = consts_va >= 0x10000 && TryRead(consts_va, globals, cb) == cb;
+		}
+		std::lock_guard lock(cache_mutex);
+		if (ok) {
+			cache_valid    = true;
+			cache_time     = MonoSec();
+			cache_scene    = scene;
+			cache_scene_at = scene_at;
+			std::memcpy(cache_table, table_words, sizeof(cache_table));
+			std::memcpy(cache_consts, globals, sizeof(cache_consts));
+		} else {
+			bool armed = false;
+			{
+				std::lock_guard g(g_mutex);
+				armed = g_composite_armed != 0;
+			}
+			if (!armed || !cache_valid || MonoSec() - cache_time > 0.5) return false;
+			scene    = cache_scene;
+			scene_at = cache_scene_at;
+			std::memcpy(table_words, cache_table, sizeof(table_words));
+			std::memcpy(globals, cache_consts, sizeof(globals));
+			g_taa_diag[8].fetch_add(1, std::memory_order_relaxed);
+		}
+		if (!Plain2D(scene)) return false;
+	} else if (!ResolvePath(ud, ud_have, P.taa_composite_scene, &scene_at) || TryRead(scene_at, scene.fields, 32) != 32 || !Plain2D(scene)) {
 		return false;
 	}
+	const uint32_t width = scene.Width5() + 1u, height = scene.Height5() + 1u;
+	if (static_cast<uint32_t>(scene.Format()) != P.taa_composite_scene_format) {
+		return reject("scene format", static_cast<float>(scene.Format()), static_cast<float>(P.taa_composite_scene_format), width, height);
+	}
+	const auto render = LevelSize(g_level.load());
+	if (width != render.first || height != render.second) return reject("scene size", static_cast<float>(render.first), static_cast<float>(render.second), width, height);
+	if (P.taa_composite_table) {
+		// The table's scene T# must be the image this draw samples (the path read above).
+		if (std::memcmp(table_words + P.taa_composite_scene_off / 4u, scene.fields, 32) != 0) return reject("scene T# moved", 0, 0, width, height);
+	} else if (TryRead(root, pointers, sizeof(pointers)) != sizeof(pointers) ||
+	           TryRead(pointers[0] & 0xffffffffffffull, globals, 24 * 4) != 24 * 4) {
+		return false;
+	}
+	float dimensions[2] {};
+	std::memcpy(dimensions, globals, sizeof(dimensions));
+	if (std::fabs(dimensions[0] - width) > 0.1f || std::fabs(dimensions[1] - height) > 0.1f) return reject("source dimensions", dimensions[0], dimensions[1], width, height);
 	Snapshot frame {};
 	{
 		std::lock_guard lock(g_mutex);
 		if (!g_composite_taa) return false;
+		// Only the composite of a frame whose TAA the route replaced: a frame that kept the title's TAA (its capture
+		// failed, or the route was not ready) shows the title's own image, never HLX over another frame's inputs.
+		if (P.taa_composite_table && (g_composite_armed == 0 || g_composite_taa->id != g_composite_armed)) return false;
+		g_composite_armed = 0;
 		frame = *g_composite_taa;
+		if (g_early_guides != 0 && g_early_guides == g_composite_taa->id) { // the TAA pass's copies, not the reused memory
+			frame.res[kDepth].t       = g_dev.hlx[kDepth];
+			frame.res[kDepth].handle  = 0;
+			frame.res[kMotion].t      = g_dev.hlx[kMotion];
+			frame.res[kMotion].handle = 0;
+		}
 		if (frame.Field<uint32_t>(0x6f8) != width || frame.Field<uint32_t>(0x6fc) != height) return false;
 		frame.id = ++g_sequence;
 		frame.stage = 5;
@@ -4309,6 +4840,10 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		SetField<uint32_t>(frame, 0x700, g_dev.region[kOutput].w);
 		SetField<uint32_t>(frame, 0x704, g_dev.region[kOutput].h);
 		SetField<float>(frame, 0x72c, 1.0f); // scene has already passed through exposure/post-processing
+		if (CompositeKeepsTaa()) { // the title's TAA resolved the jitter already
+			SetField<float>(frame, 0x6e8, 0.0f);
+			SetField<float>(frame, 0x6ec, 0.0f);
+		}
 		const double now = MonoSec(), elapsed = g_composite_time == 0 ? 0 : now - g_composite_time;
 		SetField<float>(frame, 0x710, elapsed > 0.001 && elapsed < 0.1 ? static_cast<float>(elapsed * 1000) : 16.6667f);
 		SetField<uint8_t>(frame, 0x718, elapsed == 0 || elapsed > 0.1 ? 1 : 0);
@@ -4316,34 +4851,60 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 		g_pending.push_back(std::make_shared<Snapshot>(frame));
 	}
 	if (!TakeBoundary(packet, ps, false, out)) return false;
-	// Clone this verified composite's globals. Its cubic source dimensions become
-	// 4K, so its normalized scene lookup is 1:1; UI and mirror/crop constants stay.
-	const uint64_t table = kCompositeTables + (frame.id % kSlots) * 128u;
-	static_assert(kCompositeTables + kSlots * 128u <= kControlSize);
-	auto* copy = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table);
-	const uint64_t global_address = g_dev.control.va + table + 32u;
-	copy[0] = static_cast<uint32_t>(global_address);
-	copy[1] = static_cast<uint32_t>(global_address >> 32u);
-	copy[2] = static_cast<uint32_t>(pointers[1]);
-	copy[3] = static_cast<uint32_t>(pointers[1] >> 32u);
-	for (unsigned i = 0; i < 24; ++i) copy[8 + i] = globals[i];
 	const float output_dimensions[4] = {static_cast<float>(g_dev.region[kOutput].w), static_cast<float>(g_dev.region[kOutput].h),
 	                                    1.0f / g_dev.region[kOutput].w, 1.0f / g_dev.region[kOutput].h};
 	uint32_t bits[4];
 	std::memcpy(bits, output_dimensions, sizeof(bits));
-	for (unsigned i = 0; i < 4; ++i) copy[8 + i] = bits[i];
-	for (unsigned i = 0; i < 8; ++i) copy[8 + 16 + i] = g_dev.hlx[kOutput].fields[i];
-	*replacement_ud = g_dev.control.va + table;
+	if (P.taa_composite_table) {
+		// A private copy of the table (HLX's output as its scene) pointing at a private copy of the constants (the
+		// source size = HLX's output size; the output's inverse size, the dither and the rest stay the title's).
+		const uint64_t slot_off = kCompositeWideTables + (frame.id % kSlots) * kCompositeWideBytes;
+		static_assert(kCompositeWideTables + kSlots * kCompositeWideBytes <= kControlSize);
+		auto*          tcopy    = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + slot_off);
+		auto*          ccopy    = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + slot_off + 64u);
+		const uint64_t cva      = g_dev.control.va + slot_off + 64u;
+		for (unsigned i = 0; i < P.taa_composite_consts_bytes / 4u; ++i) ccopy[i] = globals[i];
+		ccopy[0] = bits[0];
+		ccopy[1] = bits[1];
+		for (unsigned i = 0; i < P.taa_composite_table_bytes / 4u; ++i) tcopy[i] = table_words[i];
+		for (unsigned i = 0; i < 8; ++i) tcopy[P.taa_composite_scene_off / 4u + i] = g_dev.hlx[kOutput].fields[i];
+		tcopy[P.taa_composite_consts_ptr / 4u]      = static_cast<uint32_t>(cva);
+		tcopy[P.taa_composite_consts_ptr / 4u + 1u] = static_cast<uint32_t>(cva >> 32u);
+		*replacement_ud = g_dev.control.va + slot_off;
+	} else {
+		// Clone this verified composite's globals. Its cubic source dimensions become
+		// 4K, so its normalized scene lookup is 1:1; UI and mirror/crop constants stay.
+		const uint64_t table = kCompositeTables + (frame.id % kSlots) * 128u;
+		static_assert(kCompositeTables + kSlots * 128u <= kControlSize);
+		auto* copy = reinterpret_cast<volatile uint32_t*>(g_dev.control.cpu + table);
+		const uint64_t global_address = g_dev.control.va + table + 32u;
+		copy[0] = static_cast<uint32_t>(global_address);
+		copy[1] = static_cast<uint32_t>(global_address >> 32u);
+		copy[2] = static_cast<uint32_t>(pointers[1]);
+		copy[3] = static_cast<uint32_t>(pointers[1] >> 32u);
+		for (unsigned i = 0; i < 24; ++i) copy[8 + i] = globals[i];
+		for (unsigned i = 0; i < 4; ++i) copy[8 + i] = bits[i];
+		for (unsigned i = 0; i < 8; ++i) copy[8 + 16 + i] = g_dev.hlx[kOutput].fields[i];
+		*replacement_ud = g_dev.control.va + table;
+	}
 	// This composite's explicit U transform cancels the vertex shader's X
 	// reversal. Its displayed scene and guides use the native render orientation.
-	EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false);
+	// (A display-referred scene, GTA VI's, is already encoded: the HUD-less copy takes it as it is.)
+	EmitHudless(g_dev.hlx[kOutput], frame.id, out->after, false, P.taa_composite_ldr);
 	static std::atomic<unsigned> logged {0};
 	if (logged.fetch_add(1) < 3 || frame.id % 600 == 0) {
-		LogJson("{\"event\":\"hlx_composite\",\"invocation\":%llu,\"render\":[%u,%u],\"output\":[%u,%u],\"scene_va\":\"0x%llx\",\"sampled_va\":\"0x%llx\"}",
+		LogJson("{\"event\":\"hlx_composite\",\"invocation\":%llu,\"render\":[%u,%u],\"output\":[%u,%u],\"scene_va\":\"0x%llx\",\"sampled_va\":\"0x%llx\",\"user_data\":%u}",
 		        static_cast<unsigned long long>(frame.id), width, height, g_dev.region[kOutput].w, g_dev.region[kOutput].h,
-		        static_cast<unsigned long long>(scene.Base40()), static_cast<unsigned long long>(g_dev.hlx[kOutput].Base40()));
+		        static_cast<unsigned long long>(scene.Base40()), static_cast<unsigned long long>(g_dev.hlx[kOutput].Base40()), cu);
 	}
 	return true;
+}
+uint32_t CompositeUserData() {
+	return Prof().taa_composite_table ? Prof().taa_composite_ud : 0u;
+}
+bool CompositeDrawCount(uint32_t count) {
+	const auto& c = Prof().taa_composite_counts;
+	return std::find(c.begin(), c.end(), count) != c.end();
 }
 
 FrameGenMode FrameGen() {
@@ -4704,6 +5265,12 @@ bool DepthTargetWanted() {
 }
 void NoteDepthTarget(uint64_t, uint32_t, uint32_t, uint32_t) {}
 bool TakeBoundary(uint64_t, uint64_t, bool, Boundary*) {
+	return false;
+}
+uint32_t CompositeUserData() {
+	return 0;
+}
+bool CompositeDrawCount(uint32_t) {
 	return false;
 }
 bool TakeComposite(uint64_t, uint64_t, const uint32_t*, uint32_t, Boundary*, uint64_t*) {

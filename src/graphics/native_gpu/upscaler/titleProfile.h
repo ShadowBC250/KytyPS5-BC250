@@ -85,12 +85,26 @@ struct TitleProfile {
 	bool     taa_startup_presets = false; // the launcher applied the profile's render constants before title initialization
 	uint64_t taa_composite_hash = 0; // optional lower-resolution scene/UI composite to replace with HLX's output
 	Path     taa_composite_scene;
+	// upscale_composite kind "table_bicubic_v1" (Grand Theft Auto VI): the composite reads its scene T# from a table
+	// at user data pair taa_composite_ud, and its sizes through a pointer in that table (source w, h as floats at +0, +4).
+	// Kyty replaces the user data pair with a private copy of the table: HLX's output as the scene, a copy of the
+	// constants with the source size set to the output size (the bicubic lookup becomes 1:1).
+	bool     taa_composite_table = false;
+	uint32_t taa_composite_ud = 0;           // user data pair replaced (DeS: 0, the globals root)
+	uint32_t taa_composite_table_bytes = 0;  // copied table size
+	uint32_t taa_composite_scene_off = 0;    // scene T# in the table
+	uint32_t taa_composite_consts_ptr = 0;   // pointer to the constants in the table
+	uint32_t taa_composite_consts_bytes = 0; // copied constants size
+	uint32_t taa_composite_scene_format = 71; // the scene's texture format (GTA VI: 50, 2_10_10_10 UNORM)
+	bool     taa_composite_ldr = false;      // the scene is display-referred (after tone mapping): no HDR, no auto exposure
+	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, GTA VI 3)
 	float    taa_near = 0.1f, taa_far = 10000.0f, taa_fov = 1.0f;
 	bool     taa_depth_linear = false; // "depth_linear": the depth input is view depth (converted to reversed Z at near 0.1)
 	uint32_t taa_hlx_flags = 0;     // 0: Kyty's default
 	// Frame generation's HUD-less frame: the title's final composite (pixel shader hash) draws its UI over this scene
 	// (a T# path from the composite's user data); Kyty saves sRGB(scene) there (fg_hudless.s). 0: none.
 	bool     taa_hl_replay = false; // replay the title's own composite with a transparent UI texture
+	bool     taa_hl_rgba8  = false; // "rgba8_composite": the upscale composite saves HLX's output as an 8_8_8_8 HUD-less frame
 	uint64_t taa_hl_hash = 0;
 	Path     taa_hl_scene;
 	// adapter taa_static_v1 (tools/upscaler-scan static discovery, no launch): the paths come from the shaders; what only
@@ -101,6 +115,9 @@ struct TitleProfile {
 	// through a descriptor the title itself builds for it (another pass samples it)
 	bool              taa_depth_target = false;
 	std::vector<Path> taa_cal_buffers, taa_cal_tables;
+	uint32_t          taa_cal_buffer_bytes = 2048; // how much of each constant buffer the calibration reads (constants.buffer_bytes)
+	bool              taa_jitter_from_image = false; // the jitter is the constant pair whose change the image shows (GTA VI: its TAA reads none)
+	uint32_t          taa_guide_lines = 720;         // guide / calibration planes are at most this many lines (factor = ceil(h / lines))
 	float             taa_mv_scale_x = 0.0f, taa_mv_scale_y = 0.0f; // calibrated: FSR scale per render pixel axis (0: unset)
 };
 
@@ -203,6 +220,9 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 		}
 		if (p.taa_outputs.size() != 2) p.taa_outputs.clear();
 		const Json* c   = JGet(t, "constants");
+		if (uint64_t bb = 0; JU64(JGet(c, "buffer_bytes"), &bb) && bb >= 256 && bb <= 16384 && bb % 64 == 0) p.taa_cal_buffer_bytes = static_cast<uint32_t>(bb);
+		if (const Json* fi = JGet(t, "jitter_from_image"); fi != nullptr && fi->is_boolean()) p.taa_jitter_from_image = fi->get<bool>();
+		if (uint64_t gl = 0; JU64(JGet(t, "guide_lines"), &gl) && gl >= 360 && gl <= 2160) p.taa_guide_lines = static_cast<uint32_t>(gl);
 		if (const Json* b = JGet(c, "buffers"); b != nullptr && b->is_array()) {
 			for (const auto& e: *b) {
 				TitleProfile::Path q;
@@ -265,6 +285,37 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 			p.taa_composite_hash = std::strtoull(hash.c_str(), nullptr, 16);
 		}
 	}
+	// {"kind": "table_bicubic_v1", "shader_hash": "..", "table_ud": 2, "table_bytes": 64, "scene_offset": 0,
+	//  "constants_pointer": 32, "constants_bytes": 208, "scene_format": 50, "display_referred": true, "draw_counts": [3]}
+	if (const Json* composite = JGet(t, "upscale_composite"); composite != nullptr && JStr(JGet(composite, "kind")) == "table_bicubic_v1") {
+		const std::string hash = JStr(JGet(composite, "shader_hash"));
+		uint64_t ud = 0, tb = 0, so = 0, cp = 0, cb = 0, sf = 0;
+		if (!hash.empty() && JU64(JGet(composite, "table_ud"), &ud) && ud + 1 < 16 && JU64(JGet(composite, "table_bytes"), &tb) &&
+		    JU64(JGet(composite, "scene_offset"), &so) && JU64(JGet(composite, "constants_pointer"), &cp) &&
+		    JU64(JGet(composite, "constants_bytes"), &cb) && tb >= 40 && tb <= 64 && so + 32 <= tb && cp + 8 <= tb && cb >= 32 &&
+		    cb <= 256 && (tb % 4) == 0 && (cb % 4) == 0 && (so % 4) == 0 && (cp % 8) == 0) {
+			p.taa_composite_table       = true;
+			p.taa_composite_ud          = static_cast<uint32_t>(ud);
+			p.taa_composite_table_bytes = static_cast<uint32_t>(tb);
+			p.taa_composite_scene_off   = static_cast<uint32_t>(so);
+			p.taa_composite_consts_ptr  = static_cast<uint32_t>(cp);
+			p.taa_composite_consts_bytes = static_cast<uint32_t>(cb);
+			p.taa_composite_scene.ud    = static_cast<uint32_t>(ud);
+			p.taa_composite_scene.offs  = {static_cast<uint32_t>(so)};
+			p.taa_composite_scene.inline_ud = false;
+			if (JU64(JGet(composite, "scene_format"), &sf) && sf != 0 && sf < 128) p.taa_composite_scene_format = static_cast<uint32_t>(sf);
+			if (const Json* d = JGet(composite, "display_referred"); d != nullptr && d->is_boolean()) p.taa_composite_ldr = d->get<bool>();
+			if (const Json* n = JGet(composite, "draw_counts"); n != nullptr && n->is_array() && !n->empty()) {
+				p.taa_composite_counts.clear();
+				for (const auto& e: *n) {
+					uint64_t c = 0;
+					if (JU64(&e, &c) && c >= 3 && c <= 6) p.taa_composite_counts.push_back(static_cast<uint32_t>(c));
+				}
+				if (p.taa_composite_counts.empty()) p.taa_composite_counts = {3};
+			}
+			p.taa_composite_hash = std::strtoull(hash.c_str(), nullptr, 16);
+		}
+	}
 	const Json* f        = JGet(t, "formats");
 	const char* names[4] = {"color", "depth", "motion", "output"};
 	for (int i = 0; i < 4; i++) {
@@ -283,8 +334,10 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 	if (JU64(JGet(t, "hlx_flags"), &flags)) p.taa_hlx_flags = static_cast<uint32_t>(flags);
 	// "hudless": {"composite_shader_hash": "0x..", "scene": [ud, off...], "encoding": "srgb_a2b10g10r10"} (optional)
 	if (const Json* hl = JGet(t, "hudless"); hl != nullptr &&
-	    (JStr(JGet(hl, "encoding")) == "srgb_a2b10g10r10" || JStr(JGet(hl, "encoding")) == "replay_a2b10g10r10")) {
+	    (JStr(JGet(hl, "encoding")) == "srgb_a2b10g10r10" || JStr(JGet(hl, "encoding")) == "replay_a2b10g10r10" ||
+	     JStr(JGet(hl, "encoding")) == "rgba8_composite")) {
 		p.taa_hl_replay = JStr(JGet(hl, "encoding")) == "replay_a2b10g10r10";
+		p.taa_hl_rgba8  = JStr(JGet(hl, "encoding")) == "rgba8_composite";
 		const std::string hh = JStr(JGet(hl, "composite_shader_hash"));
 		if (!hh.empty() && JPath(JGet(hl, "scene"), &p.taa_hl_scene)) p.taa_hl_hash = std::strtoull(hh.c_str(), nullptr, 16);
 	}

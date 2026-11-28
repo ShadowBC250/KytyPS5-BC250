@@ -91,6 +91,23 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
               [f'Argument: --screen-width\nArgument: {width}', f'Argument: --screen-height\nArgument: {height}'],
               ['KYTY_UPSCALE_OUTPUT=', 'Argument: 3840', 'Argument: 2160'],
               args=['--game', str(temp/'eboot.bin'), '--screen-width', '3840', '--screen-height', '2160'])
+    tested_gta = bundle/'upscalers/title-profiles/PPSA38500-01.002.001-4a8b2d1dc72d.json'
+    game = json.loads(tested_gta.read_text())['game']
+    profile.write_text(json.dumps({'game': game}))
+    gta = dict(extra, KYTY_BC250_TITLE_ID='PPSA38500', KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='performance')
+    route(gta, 'GTA VI Performance', 'kyty_emulator_gta_vi',
+          ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_FRAMEGEN=fsr3', 'KYTY_FRAMEGEN_WORKING_HEIGHT=1440',
+           'PPSA38500-render-performance.json', 'KYTY_SAVEDATA_TRANSACTIONS=1'])
+    for preset in ('balanced', 'quality'):
+        route(dict(gta, KYTY_UPSCALE_PRESET=preset, KYTY_FRAMEGEN='off'), f'GTA VI {preset} without FG',
+              'kyty_emulator_gta_vi', ['KYTY_FRAMEGEN=off', f'PPSA38500-render-{preset}.json'],
+              ['KYTY_FRAMEGEN_WORKING_HEIGHT='])
+    route(dict(gta, KYTY_UPSCALER='game'), 'GTA VI with Game TAA', 'kyty_emulator_gta_vi',
+          ['KYTY_UPSCALER=game', 'KYTY_FRAMEGEN=off'], ['KYTY_RENDER_PRESET_PATCH='])
+    game['sha256'] = '0' * 64
+    profile.write_text(json.dumps({'game': game}))
+    route(gta, 'GTA VI executable mismatch', 'kyty_emulator_native',
+          absent=['KYTY_RENDER_PRESET_PATCH=', 'KYTY_SAVEDATA_TRANSACTIONS='])
     route({}, 'Native ray tracing and activity', 'kyty_emulator_native',
           ['Argument: --native-rt', 'Argument: --launch-activity', 'Argument: Mission'], args=['--native-rt', '--launch-activity', 'Mission'])
     route({'KYTY_NATIVE_GPU_PM4_MODE': 'fast'}, 'Fast with native RT enabled', 'kyty_emulator_fast',

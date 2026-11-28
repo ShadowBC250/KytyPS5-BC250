@@ -15,11 +15,17 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
 #include <map>
 #include <vector>
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 
 namespace Libs {
 
@@ -284,6 +290,103 @@ static int32_t                   g_next_transaction_resource = 1;
 static std::deque<SaveDataEvent> g_save_data_events;
 static SaveDataMountSlots        g_mount_slots;
 static Common::Mutex             g_mount_mutex;
+
+// Save data update transactions. sceSaveDataPrepare starts an update of a mounted save; sceSaveDataCommit, or
+// sceSaveDataUmount2 with SCE_SAVE_DATA_UMOUNT_MODE_COMMIT, confirms it; sceSaveDataCancel, or UMOUNT_MODE_CANCEL, cancels
+// it and the save returns to its state at Prepare (SDK save_data_defs.h / save_data_api.h). Kyty copies the save
+// directory at Prepare, outside every title's save root (DirNameSearch never lists it), and swaps the copy back on
+// cancel. A plain unmount of an update nobody committed keeps the changes, as Kyty always did (the SDK has that unmount
+// fail; titles that relied on the old leniency keep saving). One transaction resource may cover several mounts. GTA VI (PPSA38500) checks cancel at boot: it writes a file
+// inside a prepared update of SAVEDATA00, unmounts with CANCEL, mounts read-only and expects the file to be gone.
+static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_CANCEL    = 1u << 1u;
+struct SaveDataTransaction {
+	int32_t               resource = 0;
+	std::filesystem::path directory;
+	std::filesystem::path snapshot;
+};
+using SaveDataTransactions = std::map<std::string, SaveDataTransaction>;
+static SaveDataTransactions g_transactions; // prepared mounts by mount point (one resource may cover several), under g_mount_mutex
+
+static std::filesystem::path transaction_root() {
+	return std::filesystem::path(SAVE_DATA_DIR) / ".kyty-transactions";
+}
+
+// Enable this for titles that rely on save-data rollback.
+static bool transactions_enabled() {
+#ifdef __linux__
+	const char* value = std::getenv("KYTY_SAVEDATA_TRANSACTIONS");
+	return value != nullptr && std::strcmp(value, "1") == 0;
+#else
+	return false;
+#endif
+}
+
+// Under g_mount_mutex: copies `directory` aside (SAVE_DATA_ERROR_INTERNAL: no copy; Prepare still succeeds). A mount
+// already prepared keeps its first copy.
+static int begin_transaction(int32_t resource, const std::string& mount_point, const std::filesystem::path& directory) {
+	if (g_transactions.count(mount_point) != 0) {
+		return OK;
+	}
+	SaveDataTransaction transaction {resource, directory, {}};
+	std::error_code error;
+	std::filesystem::create_directories(transaction_root(), error);
+	if (error) return SAVE_DATA_ERROR_INTERNAL;
+#ifdef __linux__
+	std::string snapshot = (transaction_root() / "snapshot-XXXXXX").string();
+	if (mkdtemp(snapshot.data()) == nullptr) {
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+	transaction.snapshot = snapshot;
+#else
+	return SAVE_DATA_ERROR_INTERNAL;
+#endif
+	std::filesystem::copy(directory, transaction.snapshot,
+	                      std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks, error);
+	if (error) {
+		std::error_code ignored;
+		std::filesystem::remove_all(transaction.snapshot, ignored);
+		// The save goes on without a copy: Commit keeps it as always, only a Cancel cannot roll it back.
+		std::fprintf(stderr, "SaveData: no copy of %s for the update of %s (%s); a cancel will not roll it back\n",
+		             directory.string().c_str(), mount_point.c_str(), error.message().c_str());
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+	// The copy keeps each file's write time, so a cancelled save still sorts by its old time (newest_save_time).
+	for (std::filesystem::recursive_directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+		std::error_code file_error;
+		if (it->is_regular_file(file_error) && !file_error) {
+			const auto time = std::filesystem::last_write_time(it->path(), file_error);
+			if (!file_error) {
+				std::filesystem::last_write_time(transaction.snapshot / std::filesystem::relative(it->path(), directory, file_error), time,
+				                                 file_error);
+			}
+		}
+	}
+	g_transactions.emplace(mount_point, std::move(transaction));
+	return OK;
+}
+
+// Under g_mount_mutex: keeps the update.
+static SaveDataTransactions::iterator commit_transaction(SaveDataTransactions::iterator it) {
+	std::error_code error;
+	std::filesystem::remove_all(it->second.snapshot, error);
+	return g_transactions.erase(it);
+}
+
+// Exchange the two directories atomically so a crash during rollback cannot leave the save path empty.
+static int cancel_transaction(SaveDataTransactions::iterator* it) {
+	const auto& transaction = (*it)->second;
+#ifdef __linux__
+	if (renameat2(AT_FDCWD, transaction.snapshot.c_str(), AT_FDCWD, transaction.directory.c_str(), RENAME_EXCHANGE) != 0) {
+		const int error = errno;
+		std::fprintf(stderr, "SaveData: cancel of the update of %s kept the update (%s)\n", transaction.directory.string().c_str(),
+		             std::strerror(error));
+		*it = g_transactions.erase(*it);
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+#endif
+	*it = commit_transaction(*it);
+	return OK;
+}
 
 static bool valid_path_component(std::string_view name) {
 	return !name.empty() && name != "." && name != ".." &&
@@ -989,6 +1092,13 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 		return SAVE_DATA_ERROR_NOT_FOUND;
 	}
 
+	if (auto it = g_transactions.find(point); it != g_transactions.end()) {
+		if ((mode & SAVE_DATA_UMOUNT_MODE_CANCEL) != 0) {
+			cancel_transaction(&it); // (a failed roll-back keeps the update and still unmounts, as before)
+		} else {
+			commit_transaction(it); // UMOUNT_MODE_COMMIT (1), or a plain unmount (see g_transactions)
+		}
+	}
 	if ((mode & SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC) != 0) {
 		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
 	}
@@ -1011,6 +1121,15 @@ int KYTY_SYSV_ABI SaveDataPrepare(const SaveDataMountPoint*   mount_point,
 	     "\t prepare_mode = %" PRIu32 "\n",
 	     mount_point->data, param->resource, param->prepare_mode);
 
+	if (!transactions_enabled() || std::memchr(mount_point->data, 0, sizeof(mount_point->data)) == nullptr) {
+		return OK; // (as before the transactions)
+	}
+	Common::LockGuard lock(g_mount_mutex);
+	const int slot = g_mount_slots.Find(mount_point->data);
+	if (slot == SaveDataMountSlots::FULL) {
+		return OK; // not a mount of ours: no update to roll back, as before (the SDK would say NOT_MOUNTED)
+	}
+	begin_transaction(param->resource, mount_point->data, g_mount_slots.Directory(static_cast<size_t>(slot)));
 	return OK;
 }
 
@@ -1025,11 +1144,30 @@ int KYTY_SYSV_ABI SaveDataCommit(const SaveDataCommitParam* param) {
 	     "\t commit_mode = %" PRIu32 "\n",
 	     param->resource, param->commit_mode);
 
+	Common::LockGuard lock(g_mount_mutex);
+	for (auto it = g_transactions.begin(); it != g_transactions.end();) {
+		it = it->second.resource == param->resource ? commit_transaction(it) : std::next(it);
+	}
 	if ((param->commit_mode & SAVE_DATA_COMMIT_MODE_BACKUP_ASYNC) != 0) {
-		Common::LockGuard lock(g_mount_mutex);
 		queue_save_data_event(SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP_END, 0, nullptr, nullptr);
 	}
 
+	return OK;
+}
+
+int KYTY_SYSV_ABI SaveDataCancel(int32_t resource) {
+	PRINT_NAME();
+
+	LOGF("\t resource = %" PRId32 "\n", resource);
+
+	Common::LockGuard lock(g_mount_mutex);
+	for (auto it = g_transactions.begin(); it != g_transactions.end();) {
+		if (it->second.resource != resource) {
+			++it;
+		} else {
+			cancel_transaction(&it); // (a failed roll-back keeps the update, as before)
+		}
+	}
 	return OK;
 }
 
@@ -1406,6 +1544,7 @@ LIB_DEFINE(InitSaveDataNative_1) {
 	LIB_FUNC("lJUQuaKqoKY", ::Libs::SaveData::SaveDataDeleteTransactionResource);
 	LIB_FUNC("sDCBrmc61XU", ::Libs::SaveData::SaveDataPrepare);
 	LIB_FUNC("ie7qhZ4X0Cc", ::Libs::SaveData::SaveDataCommit);
+	LIB_FUNC("e6y3WMBYbiM", ::Libs::SaveData::SaveDataCancel);
 	LIB_FUNC("oQySEUfgXRA", ::Libs::LibKernel::OnHostStack<&::Libs::SaveData::SaveDataSetupSaveDataMemory2>::Call);
 	LIB_FUNC("QwOO7vegnV8", ::Libs::SaveData::SaveDataGetSaveDataMemory2);
 	LIB_FUNC("cduy9v4YmT4", ::Libs::SaveData::SaveDataSetSaveDataMemory2);
@@ -1437,6 +1576,7 @@ LIB_DEFINE(InitSaveData_1) {
 	LIB_FUNC("lJUQuaKqoKY", SaveData::SaveDataDeleteTransactionResource);
 	LIB_FUNC("sDCBrmc61XU", SaveData::SaveDataPrepare);
 	LIB_FUNC("ie7qhZ4X0Cc", SaveData::SaveDataCommit);
+	LIB_FUNC("e6y3WMBYbiM", SaveData::SaveDataCancel);
 	LIB_FUNC("oQySEUfgXRA", ::Libs::LibKernel::OnHostStack<&SaveData::SaveDataSetupSaveDataMemory2>::Call);
 	LIB_FUNC("QwOO7vegnV8", SaveData::SaveDataGetSaveDataMemory2);
 	LIB_FUNC("cduy9v4YmT4", SaveData::SaveDataSetSaveDataMemory2);
