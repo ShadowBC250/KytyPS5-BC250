@@ -2391,6 +2391,23 @@ static int AprHostFd(uint32_t file_id, const std::filesystem::path& host_path) {
 	}
 	const int fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
+		// KYTY_APR_FADVISE=random (default) | normal | sequential: the access hint for the title's files. A title's
+		// streamer reads small pieces spread over huge files; the kernel's read-ahead (read_ahead_kb, often 1 MiB)
+		// then reads data nobody asked for. With RANDOM the disk reads only what the title asks (and what
+		// AprReadahead asks with WILLNEED, which still works). On the BC-250's PCIe 2.0 x2 M.2 that bandwidth counts.
+		static const int advice = [] {
+			const char* v = std::getenv("KYTY_APR_FADVISE");
+			if (v != nullptr && std::strcmp(v, "normal") == 0) {
+				return POSIX_FADV_NORMAL;
+			}
+			if (v != nullptr && std::strcmp(v, "sequential") == 0) {
+				return POSIX_FADV_SEQUENTIAL;
+			}
+			return POSIX_FADV_RANDOM;
+		}();
+		if (advice != POSIX_FADV_NORMAL) {
+			::posix_fadvise(fd, 0, 0, advice);
+		}
 		fds.emplace(file_id, fd);
 	}
 	return fd;
