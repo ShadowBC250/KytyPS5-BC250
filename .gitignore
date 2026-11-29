@@ -10,3 +10,4 @@ CMakeUserPresets.json
 # Python bytecode
 __pycache__/
 *.pyc
+_acompanhamento/

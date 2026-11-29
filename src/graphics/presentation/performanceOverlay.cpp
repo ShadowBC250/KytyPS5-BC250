@@ -765,11 +765,10 @@ struct FrameTimeLog {
 	void Flip(const FrameWindow& window, Clock::time_point now) {
 		if (!checked) {
 			checked = true;
-			if (const char* path = std::getenv("KYTY_FRAMETIME_LOG"); path != nullptr && path[0] != ' ') {
+			if (const char* path = std::getenv("KYTY_FRAMETIME_LOG"); path != nullptr && path[0] != '\0') {
 				file = std::fopen(path, "w");
 				if (file != nullptr) {
-					std::fprintf(file, "# t_s,frames,mean_ms,worst_ms | HITCH t_s ms activity
-");
+					std::fprintf(file, "# t_s,frames,mean_ms,worst_ms | HITCH t_s ms activity\n");
 				}
 			}
 			start  = now;
@@ -785,13 +784,11 @@ struct FrameTimeLog {
 		const auto t = [&](Clock::time_point at) { return std::chrono::duration<double>(at - start).count(); };
 		while (next_hitch != window.next_hitch) {
 			const Hitch& hitch = window.hitches[next_hitch];
-			std::fprintf(file, "HITCH %.2f %.1f %s
-", t(hitch.time), hitch.ms, HitchActivity(hitch).c_str());
+			std::fprintf(file, "HITCH %.2f %.1f %s\n", t(hitch.time), hitch.ms, HitchActivity(hitch).c_str());
 			next_hitch = (next_hitch + 1) % HITCH_HISTORY;
 		}
 		if (now - second >= std::chrono::seconds(1)) {
-			std::fprintf(file, "%.0f,%u,%.2f,%.1f
-", t(now), frames, sum_ms / frames, max_ms);
+			std::fprintf(file, "%.0f,%u,%.2f,%.1f\n", t(now), frames, sum_ms / frames, max_ms);
 			std::fflush(file);
 			second = now;
 			frames = 0;

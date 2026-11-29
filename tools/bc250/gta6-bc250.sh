@@ -1,13 +1,16 @@
 #!/bin/bash
 # GTA VI no KytyPS5 BC250 (nossa versão: fork Beta + original superkeka). Projeto: ~/projetos/kytyps5-bc250
 # PERFIL (variável ou ~/.config/KytyPS5-BC250/perfil-gta): A = fiel (TAA do jogo, sem HLX/FG) | B = HLX FSR 4 saída 1440 | C = B + geração de quadros
-BIN=${KYTYBC_BIN:-$HOME/Applications/KytyPS5-BC250/estavel/kyty_emulator}
+CANAL=${CANAL:-$(cat ~/.config/KytyPS5-BC250/canal 2>/dev/null || echo estavel)}
+[ "$CANAL" = teste ] || CANAL=estavel
+BIN=${KYTYBC_BIN:-$HOME/Applications/KytyPS5-BC250/$CANAL/kyty_emulator}
+[ -x "$BIN" ] || BIN=$HOME/Applications/KytyPS5-BC250/estavel/kyty_emulator
 PERFIL=${PERFIL:-$(cat ~/.config/KytyPS5-BC250/perfil-gta 2>/dev/null || echo A)}
 JOGO="/home/deck/Nexo/Jogos/PS5/GTA VI/GTA VI.zar"; [ -f "$JOGO" ] || JOGO="/home/deck/ (2)"
 BETA=$HOME/Applications/KytyPS5-Beta/beta11-local      # HLX (proton + helper) e patches de render vêm do pacote Beta 11
 DADOS=$HOME/.local/share/KytyPS5-BC250
 LOGD=$DADOS/logs; mkdir -p "$LOGD"
-LOG=$LOGD/gta6-$(date +%Y%m%d-%H%M%S)-$PERFIL.log; ln -sfn "$LOG" "$LOGD/gta6-ultimo.log"
+LOG=$LOGD/gta6-$(date +%Y%m%d-%H%M%S)-$CANAL-$PERFIL.log; ln -sfn "$LOG" "$LOGD/gta6-ultimo.log"
 # Estabilidade do fork (streaming do .zar, AMM, mapeamento da GPU) — valem para todos os perfis
 export KYTY_APR_HOST_ARCHIVE=1 KYTY_APR_ARCHIVE_CACHE=1 KYTY_APR_LOOKAHEAD=4 \
   KYTY_AMM_SKIP_RESERVED_UNMAP=1 KYTY_AMM_SKIP_PRESENT_DRAIN=1 KYTY_AMM_RENDERER_BATCH=1 KYTY_SAVEDATA_TRANSACTIONS=1 \
@@ -15,6 +18,8 @@ export KYTY_APR_HOST_ARCHIVE=1 KYTY_APR_ARCHIVE_CACHE=1 KYTY_APR_LOOKAHEAD=4 \
   KYTY_NATIVE_GPU_STREAM_VM_RENEW=1 KYTY_NATIVE_GPU_VM_COMPLETION=0 KYTY_NATIVE_GPU_VA_DEFER=0 KYTY_NATIVE_GPU_VA_EXPLICIT=1 \
   DISABLE_LSFGVK=1 DISABLE_LSFGVK_EXPERIMENTAL=1 DISABLE_MAKO=1 DISABLE_MAKO_SPATIAL_SCALING=1
 export KYTY_HLX_HOME=$HOME/.local/share/KytyPS5-Beta/upscalers KYTY_HLX_PROTON=$BETA/proton/files
+export KYTY_FRAMETIME_LOG=$LOGD/frametime-$(date +%Y%m%d-%H%M%S)-$CANAL.log
+[ "$CANAL" = teste ] && export KYTY_ARCHIVE_IO_THREADS=${KYTY_ARCHIVE_IO_THREADS:-8}
 export KYTY_NATIVE_UPSCALER_LOG=$LOGD/upscaler-$(date +%Y%m%d-%H%M%S).jsonl
 PROF=$HOME/.config/KytyPS5-Beta/upscaler-profiles/PPSA38500-01.002.001-4a8b2d1dc72d.tested.json
 TP=$BETA/upscalers/title-profiles
