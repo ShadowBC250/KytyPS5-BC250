@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/bc250Options.h"
 #include "graphics/presentation/vrr.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -506,6 +507,21 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	}
 }
 
+// KytyPS5 BC250: as opções de imagem e se estão ligadas (verde), desligadas (cinza) ou pendentes (âmbar).
+void DrawOptions() {
+	if (!ImGui::BeginTable("##bc250_options", 2, TABLE_FLAGS)) {
+		return;
+	}
+	for (const auto& e: Bc250Options::Current()) {
+		const ImU32 color = e.kind == Bc250Options::Kind::On      ? GOOD
+		                    : e.kind == Bc250Options::Kind::Pending ? IM_COL32(255, 184, 72, 255)
+		                    : e.kind == Bc250Options::Kind::Off     ? IM_COL32(158, 158, 172, 255)
+		                                                            : IM_COL32(170, 200, 255, 255);
+		Row(e.label.c_str(), e.value, color);
+	}
+	ImGui::EndTable();
+}
+
 void DrawCompact(const Snapshot& shown) {
 	if (!ImGui::BeginTable("##performance", 2, TABLE_FLAGS)) {
 		return;
@@ -950,7 +966,9 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		} else {
 			DrawCompact(shown);
 		}
-		ImGui::TextDisabled(details ? "Shift+F2 compact   F2 hide" : "Shift+F2 details   F2 hide");
+		ImGui::Separator();
+		DrawOptions();
+		ImGui::TextDisabled(details ? "Shift+F2 compacto   F2 esconde" : "Shift+F2 detalhes   F2 esconde");
 	}
 	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	ImGui::End();

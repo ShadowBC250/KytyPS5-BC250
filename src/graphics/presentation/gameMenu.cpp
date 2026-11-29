@@ -2,6 +2,7 @@
 
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/presentation/bc250Options.h"
 #include "graphics/presentation/exitVideo.h"
 #include "loader/gamePatch.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -21,7 +22,7 @@ namespace {
 enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, ConfirmExit };
 
 enum MainItem : int { ItemResume, ItemMonitoring, ItemUpscaling, ItemCheats, ItemExit, MainItemCount };
-enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
+enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemOutput, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
 struct MenuState {
@@ -55,7 +56,7 @@ void SetState(MenuState state) {
 
 int ItemCount(Page page) {
     if (page == Page::Upscaling) {
-        return NativeUpscaler::TitleSupported() ? static_cast<int>(UpItemCount) : 1; // Back only
+        return static_cast<int>(UpItemCount);
     }
     if (page == Page::Cheats) {
         return static_cast<int>(Loader::GamePatch::ListCheats().size()) + 1; // Back
@@ -79,8 +80,8 @@ void SetCheatMessage(std::string message) {
 const char* MonitoringLabel(int mode) {
 	switch (mode) {
 		case 1: return "FPS";
-		case 2: return "Detailed";
-		default: return "Off";
+		case 2: return "Detalhado";
+		default: return "Desligado";
 	}
 }
 
@@ -93,6 +94,14 @@ void StepMonitoring(int step) {
 // the launcher, because the title sizes its frame for them.
 void StepUpscaling(int item, int step) {
 	using namespace NativeUpscaler;
+	if (item == UpItemOutput) { // vale no próximo início: o jogo escolhe a interface pela saída que vê ao abrir
+		Bc250Options::SetRealResolutionNext(!Bc250Options::RealResolutionNext());
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
+	if (!TitleSupported()) {
+		return;
+	}
 	if (item == UpItemFrameGen) { // Off <-> FSR 3 (2x), live: the next flip
 		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
 		const int n = FrameGen() == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
@@ -132,7 +141,7 @@ void Activate(const MenuState& state) {
 		return;
 	}
     if (state.page == Page::Upscaling) {
-        if (!NativeUpscaler::TitleSupported() || state.selected == UpItemBack) {
+        if (state.selected == UpItemBack) {
             SetState({Page::Main, ItemUpscaling});
         } else {
             StepUpscaling(state.selected, 1);
@@ -182,7 +191,7 @@ bool Navigate(int up_down, int left_right, bool accept, bool back) {
 		SetState(state);
 	} else if (left_right != 0 && state.page == Page::Main && state.selected == ItemMonitoring) {
 		StepMonitoring(left_right);
-	} else if (left_right != 0 && state.page == Page::Upscaling && NativeUpscaler::TitleSupported()) {
+	} else if (left_right != 0 && state.page == Page::Upscaling) {
 		StepUpscaling(state.selected, left_right);
 	} else if (accept) {
 		Activate(state);
@@ -275,7 +284,7 @@ void DrawGameMenu(vk::Extent2D extent) {
 	const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
 	ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 170));
 	ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
-    constexpr const char* hint = "Cross / Enter: select    Circle / Esc: back    PS / F10: close";
+    constexpr const char* hint = "X / Enter: escolher    O / Esc: voltar    PS / F10: fechar";
     ImGui::PushFont(nullptr, 17.0f * scale);
     const float hint_width = ImGui::CalcTextSize(hint).x + 2.0f * 24.0f * scale;
     ImGui::PopFont();
@@ -290,9 +299,9 @@ void DrawGameMenu(vk::Extent2D extent) {
 	                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
 	                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
 	ImGui::Begin("##KytyGameMenu", nullptr, flags);
-	ImGui::TextUnformatted("KytyPS5-Native");
+	ImGui::TextUnformatted("KytyPS5 BC250");
 	ImGui::SameLine();
-	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "native PS5 GPU path" : "Vulkan path");
+	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "GPU nativa (como no PS5)" : "Vulkan");
 	ImGui::Separator();
 	const float row_height = 44.0f * scale;
 	auto        row        = [&](int index, const char* label, const char* value) {
@@ -313,21 +322,39 @@ void DrawGameMenu(vk::Extent2D extent) {
         ImGui::Dummy({width, row_height});
 	};
 	if (state.page == Page::Main) {
-		row(ItemResume, "Resume", nullptr);
-		row(ItemMonitoring, "Monitoring", MonitoringLabel(PerformanceOverlayMode()));
-		row(ItemUpscaling, "Upscaling", NativeUpscaler::TitleSupported()
-		                                    ? NativeUpscaler::UpscalerName(NativeUpscaler::CurrentSettings().upscaler)
-		                                    : "n/a");
-        row(ItemCheats, "Cheats / Patches", nullptr);
-		row(ItemExit, "Exit game", nullptr);
+		row(ItemResume, "Voltar ao jogo", nullptr);
+		row(ItemMonitoring, "Monitoramento (overlay)", MonitoringLabel(PerformanceOverlayMode()));
+		row(ItemUpscaling, "Imagem (FSR, geração de quadros, saída)", nullptr);
+        row(ItemCheats, "Patches do jogo", nullptr);
+		row(ItemExit, "Sair do jogo", nullptr);
+		ImGui::Separator();
+		ImGui::PushFont(nullptr, 16.0f * scale);
+		for (const auto& e: Bc250Options::Current()) {
+			const ImVec4 color = e.kind == Bc250Options::Kind::On      ? ImVec4(0.40f, 0.88f, 0.50f, 1.0f)
+			                     : e.kind == Bc250Options::Kind::Pending ? ImVec4(1.0f, 0.72f, 0.28f, 1.0f)
+			                     : e.kind == Bc250Options::Kind::Off     ? ImVec4(0.62f, 0.62f, 0.68f, 1.0f)
+			                                                             : ImVec4(0.67f, 0.78f, 1.0f, 1.0f);
+			ImGui::TextDisabled("%s:", e.label.c_str());
+			ImGui::SameLine();
+			ImGui::TextColored(color, "%s", e.value.c_str());
+		}
+		ImGui::PopFont();
     } else if (state.page == Page::Upscaling) {
         using namespace NativeUpscaler;
-        ImGui::TextUnformatted("Upscaling");
+        ImGui::TextUnformatted("Imagem");
+        const bool        real_next = Bc250Options::RealResolutionNext();
+        const std::string out = std::string("< ") + (real_next ? "TV" : "4K") +
+                                (real_next != Bc250Options::RealResolutionNow() ? " (ao reabrir)" : "") + " >";
         if (!TitleSupported()) {
+            row(UpItemUpscaler, "Upscaler", "do jogo (TAA)");
+            row(UpItemFrameGen, "Geração de quadros", "indisponível");
+            row(UpItemOutput, "Saída de vídeo", out.c_str());
+            row(UpItemBack, "Voltar", nullptr);
+            ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
-            ImGui::TextWrapped("%s", Status().c_str());
+            ImGui::TextWrapped("4K: o jogo usa a interface 4K (proporcional) e a imagem é reduzida para a TV. "
+                               "Resolução da TV: mais leve, mas o GTA usa a interface de 1080p (botões maiores).");
             ImGui::PopFont();
-            row(0, "Back", nullptr);
         } else {
             const auto s      = CurrentSettings();
             const int  level  = s.preset == Preset::Custom ? s.level : PresetLevel(s.preset);
@@ -338,8 +365,9 @@ void DrawGameMenu(vk::Extent2D extent) {
             const std::string up = std::string("< ") + UpscalerName(s.upscaler) + " >";
             row(UpItemUpscaler, "Upscaler", up.c_str());
             const std::string fg = std::string("< ") + FrameGenName(FrameGen()) + " >";
-            row(UpItemFrameGen, "Frame generation", fg.c_str());
-            row(UpItemBack, "Back", nullptr);
+            row(UpItemFrameGen, "Geração de quadros", fg.c_str());
+            row(UpItemOutput, "Saída de vídeo", out.c_str());
+            row(UpItemBack, "Voltar", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
             if (level >= 0 && size.first != 0 && target.first != 0 && target.first != output.first) {
@@ -372,16 +400,16 @@ void DrawGameMenu(vk::Extent2D extent) {
                                    s.output_h);
             }
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
-            ImGui::TextWrapped("Warning: changing the upscaler during play restarts it and can crash the system on the BC-250 when memory is "
-                               "tight (with frame generation in particular). Choose it in the launcher before starting the game.");
+            ImGui::TextWrapped("Atenção: trocar o upscaler durante o jogo o reinicia e, com pouca memória (sobretudo com geração de quadros), "
+                               "pode travar a BC-250. O mais seguro é escolher antes de abrir o jogo.");
             ImGui::PopStyleColor();
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("Left / Right: switch upscaler (next frame). Preset and output resolution: game settings in the launcher.");
+            ImGui::TextWrapped("Esquerda / Direita: troca a opção. Upscaler e geração de quadros valem no próximo quadro; a saída de vídeo no próximo início.");
             ImGui::PopStyleColor();
             ImGui::PopFont();
         }
     } else if (state.page == Page::Cheats) {
-        ImGui::TextUnformatted("Cheats / Patches");
+        ImGui::TextUnformatted("Patches do jogo");
         const auto cheats = Loader::GamePatch::ListCheats();
         if (cheats.empty())
             ImGui::TextDisabled("%s", Loader::GamePatch::CheatStatus().c_str());
@@ -390,15 +418,15 @@ void DrawGameMenu(vk::Extent2D extent) {
             // Applied is what is running; enabled is saved for the next launch.
             std::string value;
             if (c.applied != c.enabled) {
-                value = c.enabled ? "ON (next)" : "OFF (next)";
+                value = c.enabled ? "LIGADO (próximo início)" : "DESLIGADO (próximo início)";
             } else if (c.live) {
-                value = c.enabled ? "ON  LIVE" : "OFF LIVE";
+                value = c.enabled ? "LIGADO" : "DESLIGADO";
             } else {
-                value = c.applied ? "ON  ACTIVE" : "OFF";
+                value = c.applied ? "LIGADO" : "DESLIGADO";
             }
             row(static_cast<int>(index), c.name.c_str(), value.c_str());
         }
-        row(static_cast<int>(cheats.size()), "Back", nullptr);
+        row(static_cast<int>(cheats.size()), "Voltar", nullptr);
         ImGui::Separator();
         ImGui::PushFont(nullptr, 16.0f * scale);
         const auto message = CheatMessage();
@@ -408,14 +436,14 @@ void DrawGameMenu(vk::Extent2D extent) {
             ImGui::TextWrapped("LIVE: safe one-byte patch only. Code hooks require game restart.");
         ImGui::PopFont();
 	} else {
-		ImGui::TextUnformatted("Exit the game?");
-		ImGui::TextDisabled("Progress the game has not saved is lost.");
-		row(ConfirmExitGame, "Exit game", nullptr);
-		row(ConfirmCancel, "Cancel", nullptr);
+		ImGui::TextUnformatted("Sair do jogo?");
+		ImGui::TextDisabled("O progresso que o jogo não salvou será perdido.");
+		row(ConfirmExitGame, "Sair do jogo", nullptr);
+		row(ConfirmCancel, "Cancelar", nullptr);
 	}
 	ImGui::Separator();
 	ImGui::PushFont(nullptr, 17.0f * scale);
-	ImGui::TextDisabled("Cross / Enter: select    Circle / Esc: back    PS / F10: close");
+	ImGui::TextDisabled("%s", hint);
 	ImGui::PopFont();
 	ImGui::End();
 	ImGui::PopFont();

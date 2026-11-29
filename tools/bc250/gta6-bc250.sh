@@ -38,6 +38,8 @@ esac
 # canal teste: variáveis extras de diagnóstico/experimento, uma por linha (NOME=valor), em ~/.config/KytyPS5-BC250/env-teste
 if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then
   while IFS= read -r l; do case $l in ''|\#*) ;; *=*) export "$l";; esac; done < ~/.config/KytyPS5-BC250/env-teste
+  # escolhas feitas no menu do jogo (Imagem > Saída de vídeo), para o próximo início
+  [ -f ~/.config/KytyPS5-BC250/opcoes-menu ] && while IFS= read -r l; do case $l in KYTY_*=*) export "$l";; esac; done < ~/.config/KytyPS5-BC250/opcoes-menu
 fi
 { echo "KytyPS5 BC250 — GTA VI — perfil $PERFIL — $(date)"; echo "bin: $BIN ($(sha256sum "$BIN" | cut -c1-16))"; env | grep -E '^KYTY_' | sort; } >>"$LOG"
 cd "$DADOS/runtime" || exit 1
