@@ -3368,8 +3368,14 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE3", &attribute3);
 	ctx->mutex.Lock();
 	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
+	// KytyPS5 BC250: KYTY_VIDEO_OUT_REAL_RESOLUTION=1 reports the real screen (a 1080p TV) like a PS5 connected to it,
+	// even when the title does not ask for detection; without it a 1080p TV still gets 4K frames to scale down.
+	static const bool real_resolution = [] {
+		const char* v = std::getenv("KYTY_VIDEO_OUT_REAL_RESOLUTION");
+		return v != nullptr && v[0] == '1';
+	}();
 	status->resolution =
-	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	    (((attribute3 & 4) != 0 || real_resolution) && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
