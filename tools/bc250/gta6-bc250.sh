@@ -31,6 +31,10 @@ case $PERFIL in
   C) export KYTY_UPSCALER=hlx_fsr4 KYTY_UPSCALE_PRESET=quality KYTY_UPSCALE_OUTPUT=1440 KYTY_FRAMEGEN=fsr3 KYTY_FRAMEGEN_WORKING_HEIGHT=1080 \
        KYTY_UPSCALER_PROFILE=$PROF KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;
 esac
+# canal teste: variáveis extras de diagnóstico/experimento, uma por linha (NOME=valor), em ~/.config/KytyPS5-BC250/env-teste
+if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then
+  while IFS= read -r l; do case $l in ''|\#*) ;; *=*) export "$l";; esac; done < ~/.config/KytyPS5-BC250/env-teste
+fi
 { echo "KytyPS5 BC250 — GTA VI — perfil $PERFIL — $(date)"; echo "bin: $BIN ($(sha256sum "$BIN" | cut -c1-16))"; env | grep -E '^KYTY_' | sort; } >>"$LOG"
 cd "$DADOS/runtime" || exit 1
 exec "$BIN" --game "$JOGO" --present-mode Fifo --vblank-frequency 60 --gpu -1 --console-language 17 --user-name Kyty --user-id 1000 \
