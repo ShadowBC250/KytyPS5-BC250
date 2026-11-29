@@ -30,6 +30,10 @@ case $PERFIL in
        KYTY_UPSCALER_PROFILE=$PROF KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;
   C) export KYTY_UPSCALER=hlx_fsr4 KYTY_UPSCALE_PRESET=quality KYTY_UPSCALE_OUTPUT=1440 KYTY_FRAMEGEN=fsr3 KYTY_FRAMEGEN_WORKING_HEIGHT=1080 \
        KYTY_UPSCALER_PROFILE=$PROF KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;
+  D) export KYTY_UPSCALER=game KYTY_FRAMEGEN=fsr3 KYTY_UPSCALER_PROFILE=$PROF ;;  # 0.4: TAA do jogo 1080p + FSR 3.1 FG (sem HLX/FSR 4)
+  E) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;  # 0.4: render 1080p + TAA do jogo
+  F) export KYTY_UPSCALER=game KYTY_FRAMEGEN=fsr3 KYTY_UPSCALER_PROFILE=$PROF KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;  # E + FSR 3.1 FG
+  N) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off KYTY_RENDER_PRESET_PATCH=$HOME/.config/KytyPS5-BC250/PPSA38500-render-native1080.json ;;  # 0.4: saida real + render nativo (escala 1.0)
 esac
 # canal teste: variáveis extras de diagnóstico/experimento, uma por linha (NOME=valor), em ~/.config/KytyPS5-BC250/env-teste
 if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then

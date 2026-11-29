@@ -2725,6 +2725,7 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 	     buffer_index_start, buffer_num, set_index, attribute->pixel_format, attribute->tiling_mode,
 	     attribute->aspect_ratio, attribute->width, attribute->height, attribute->pitch_in_pixel,
 	     attribute->option, category);
+	std::fprintf(stderr, "[kytybc] video_out register set=%d start=%d num=%d %ux%u pitch=%u fmt=%llx\n", set_index, buffer_index_start, buffer_num, attribute->width, attribute->height, attribute->pitch_in_pixel, (unsigned long long)attribute->pixel_format);
 
 	if (option != nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_OPTION;
