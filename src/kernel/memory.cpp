@@ -31,27 +31,11 @@
 #include <shared_mutex>
 #include <vector>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <windows.h> // IWYU pragma: keep
-#ifndef MEM_RESERVE_PLACEHOLDER
-#define MEM_RESERVE_PLACEHOLDER 0x00040000
-#endif
-#ifndef MEM_REPLACE_PLACEHOLDER
-#define MEM_REPLACE_PLACEHOLDER 0x00004000
-#endif
-#ifndef MEM_PRESERVE_PLACEHOLDER
-#define MEM_PRESERVE_PLACEHOLDER 0x00000002
-#endif
-#ifndef MEM_COALESCE_PLACEHOLDERS
-#define MEM_COALESCE_PLACEHOLDERS 0x00000001
-#endif
-#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::LibKernel::Memory {
 
@@ -1245,44 +1229,7 @@ bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
 }
 
 static bool SelfTestSub64SharedPlaceholderAlias() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	constexpr uint64_t PageSize    = 0x4000;
-	const auto         granularity = g_guest_address_space->GetGranularity();
-	if (granularity < PageSize * 2u) {
-		LOGF_COLOR(
-		    Log::Color::Yellow,
-		    "\t direct-memory sub-64K placeholder self-test skipped: granularity too small\n");
-		return true;
-	}
-
-	const auto base = FindGuestFreeRange(0, granularity, granularity);
-	if (base == 0) {
-		LOGF_COLOR(Log::Color::Red,
-		           "\t direct-memory sub-64K placeholder self-test: reserve unavailable\n");
-		return false;
-	}
-
-	const auto alias          = base + PageSize;
-	bool       ok             = false;
-	auto       failure_reason = GuestBackingStore::FailureReason::None;
-	if (g_guest_address_space->MapBacking(alias, PageSize, PageSize, VirtualMemory::Mode::ReadWrite,
-	                                      &failure_reason)) {
-		auto* ptr = reinterpret_cast<uint64_t*>(alias);
-		*ptr      = 0x4b59545953553634ull; // "KYTYSU64"
-		ok        = (*ptr == 0x4b59545953553634ull);
-		std::memset(ptr, 0, PageSize);
-
-		ok = g_guest_address_space->UnmapBacking(alias, PageSize) && ok;
-	}
-
-	LOGF_COLOR(
-	    ok ? Log::Color::Green : Log::Color::Red,
-	    "\t direct-memory sub-64K placeholder self-test: %s%s%s\n", ok ? "ok" : "failed",
-	    ok ? "" : ", reason = ", ok ? "" : GuestBackingStore::GetFailureReasonName(failure_reason));
-	return ok;
-#else
 	return true;
-#endif
 }
 
 static int ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size);
@@ -2719,7 +2666,6 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 			return KERNEL_ERROR_ENOMEM;
 		}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		// Keep the old views accessible until mmap atomically replaces them. In particular, do not
 		// publish a temporary reserved/PROT_NONE range between two direct views.
 		if (g_virtual_ranges->QuerySpan(in_addr, len, &replaced) &&
@@ -2727,7 +2673,6 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 		                [](const auto& range) { return range.type == VirtualRangeType::Direct; })) {
 			replaced_type = VirtualRangeType::Direct;
 		} else
-#endif
 		{
 			if (!IsReservedSpan(in_addr, len)) {
 				const int result = ReplaceFixedRangeWithReserved(in_addr, len);
@@ -3101,38 +3046,6 @@ uint64_t TestGuestBackingSize() {
 	return g_guest_address_space->GetBackingSize();
 }
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-bool TestWindowsBackingViewModes() {
-	constexpr uint64_t size = 0x10000;
-	GuestBackingStore backing(size);
-	void* placeholder = VirtualAlloc2(GetCurrentProcess(), nullptr, size,
-	                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-	                                  nullptr, 0);
-	if (placeholder == nullptr) {
-		return false;
-	}
-	const auto address = reinterpret_cast<uint64_t>(placeholder);
-	bool valid = true;
-	for (auto [mode, protection]: std::array {
-	         std::pair {VirtualMemory::Mode::NoAccess, DWORD {PAGE_NOACCESS}},
-	         std::pair {VirtualMemory::Mode::Read, DWORD {PAGE_READONLY}},
-	         std::pair {VirtualMemory::Mode::ReadWrite, DWORD {PAGE_READWRITE}},
-	         std::pair {VirtualMemory::Mode::ExecuteReadWrite, DWORD {PAGE_EXECUTE_READWRITE}}}) {
-		if (!backing.MapFixed(address, size, 0, mode)) {
-			valid = false;
-			break;
-		}
-		MEMORY_BASIC_INFORMATION info {};
-		// A no-access view is mapped read-write and then protected.
-		const DWORD map_protection =
-		    protection == PAGE_NOACCESS ? DWORD {PAGE_READWRITE} : protection;
-		valid = VirtualQuery(placeholder, &info, sizeof(info)) != 0 && info.Type == MEM_MAPPED &&
-		        info.Protect == protection && info.AllocationProtect == map_protection && valid;
-		backing.Unmap(address, size);
-	}
-	return VirtualFree(placeholder, 0, MEM_RELEASE) != 0 && valid;
-}
-#endif
 
 bool TestGuestFreeRangeBounds() {
 	return GuestFreeRangeContains(0x10000, 0x20000, 0x18000, 0x4000) &&

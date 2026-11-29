@@ -32,9 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 #include <pthread.h>
-#endif
 
 namespace Libs::Audio::Ajm {
 
@@ -753,9 +751,7 @@ static void AjmRunChain(AjmChain& chain) {
 }
 
 static void AjmWorkerMain() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	pthread_setname_np(pthread_self(), "AjmWorker");
-#endif
 	// Chains come in bursts; at a low P-state a worker would decode up to twice as slowly.
 	Common::Thread::RunAtTopClock("KYTY_UCLAMP");
 	auto& queue = AjmGetQueue();

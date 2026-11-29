@@ -30,9 +30,6 @@
 #include <vector>
 #include <xxhash.h>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <windows.h>
-#endif
 
 namespace Libs::Graphics {
 

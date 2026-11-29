@@ -11,14 +11,10 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 // AMD's headers declare the DLL exports for Windows only.
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #define __declspec(attribute)
-#endif
 #include <api/include/vk/ffx_api_vk.h>
 #include <upscalers/include/ffx_upscale.h>
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #undef __declspec
-#endif
 
 namespace Libs::Graphics::Fsr {
 

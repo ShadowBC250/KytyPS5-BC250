@@ -1,10 +1,6 @@
 # Keep the existing Linux IWYU warnings non-fatal.
 set(KYTY_IWYU_COMMON "-Xiwyu;--cxx17ns;-Qunused-arguments")
-if (LINUX)
-	set(KYTY_IWYU_STRICT "")
-else()
-	set(KYTY_IWYU_STRICT ";-Werror")
-endif()
+set(KYTY_IWYU_STRICT "")
 
 function(include_what_you_use target dirs)
   if (CLANG AND ("${target}" IN_LIST KYTY_IWYU))
@@ -59,11 +55,7 @@ set(KYTY_CPP_FLAGS "")
 # large ARG_MAX so response files aren't needed. Note: the Ninja generator forces a
 # response file whenever CMAKE_NINJA_FORCE_RESPONSE_FILE is *defined* (it tests
 # definedness, not the value), so on Apple it must be fully unset, not set to 0.
-if(APPLE)
-	unset(CMAKE_NINJA_FORCE_RESPONSE_FILE CACHE)
-else()
-	SET(CMAKE_NINJA_FORCE_RESPONSE_FILE 1 CACHE INTERNAL "")
-endif()
+SET(CMAKE_NINJA_FORCE_RESPONSE_FILE 1 CACHE INTERNAL "")
 
 # Guest code runs natively and needs x86-64-v3 (AVX2, BMI2, FMA), so every host has it.
 # No FMA contraction: a * b + c keeps both roundings.
@@ -99,9 +91,6 @@ elseif(CLANG OR GCC)
 
 	if (CLANG)
 	    set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -fno-rtti -fno-exceptions -fcolor-diagnostics -finput-charset=UTF-8 -fexec-charset=UTF-8 -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -fmessage-length=0")
-	    if (WIN32)
-	    	set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -static")
-	    endif()
 	else()
 		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -fno-exceptions -fdiagnostics-color=always -finput-charset=UTF-8 -fexec-charset=UTF-8 -static-libgcc -static-libstdc++ -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -Wno-unused-value -fmessage-length=0")
 	endif()

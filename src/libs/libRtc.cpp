@@ -262,17 +262,8 @@ static int KYTY_SYSV_ABI RtcGetCurrentClockLocalTime(RtcDateTime* time) {
 
 	const std::time_t now = std::time(nullptr);
 	std::tm           local {};
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	_localtime64_s(&local, &now);
-	long zone_seconds = 0;
-	long dst_bias     = 0;
-	_get_timezone(&zone_seconds);
-	_get_dstbias(&dst_bias);
-	const auto offset = -(zone_seconds + (local.tm_isdst > 0 ? dst_bias : 0));
-#else
 	localtime_r(&now, &local);
 	const auto offset = local.tm_gmtoff;
-#endif
 	return RtcGetCurrentClock(time, static_cast<int>(offset / 60));
 }
 

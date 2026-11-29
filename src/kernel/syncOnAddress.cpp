@@ -13,12 +13,10 @@
 #include <mutex>
 #include <unordered_map>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 #include <cerrno>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::LibKernel::SyncOnAddress {
 
@@ -92,7 +90,6 @@ struct CountedWaiter {
 	CountedWaiter& operator=(const CountedWaiter&) = delete;
 };
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 
 // The compare and the sleep are one step in the futex, so no wake is lost, and a raised exception comes
 // as a host signal, which ends the sleep: it sleeps the whole wait, not in slices that would leave gaps a
@@ -156,7 +153,6 @@ int WakeLinux(volatile void* address, int32_t count) {
 	return result < 0 ? KERNEL_ERROR_EINVAL : static_cast<int>(result);
 }
 
-#endif
 
 struct PortableWaiter {
 	Common::CondVar condition;
@@ -286,11 +282,7 @@ int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline,
 	}
 
 	int result = OK;
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	result = WaitLinux(address, expected, deadline, signal_poll);
-#else
-	result = WaitPortable(address, expected, deadline, signal_poll);
-#endif
 	PollSignals(signal_poll);
 	return result;
 }
@@ -358,9 +350,7 @@ int Wake(volatile void* address, int32_t count) {
 		return 0;
 	}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	return WakeLinux(address, count);
-#endif
 	return WakePortable(address, count);
 }
 

@@ -3,13 +3,8 @@
 
 static constexpr uint64_t HOST_SYSTEM_MANAGED_MIN  = 0x0000040000ull;
 static constexpr uint64_t HOST_SYSTEM_MANAGED_MAX  = 0x07ffffbfffull;
-#if defined(__APPLE__) && (defined(__x86_64__) || defined(_M_X64))
-static constexpr uint64_t HOST_SYSTEM_RESERVED_MAX = 0x0fbfffffffull;
-static constexpr uint64_t HOST_USER_MIN            = 0x7000000000ull;
-#else
 static constexpr uint64_t HOST_SYSTEM_RESERVED_MAX = 0x0fffffffffull;
 static constexpr uint64_t HOST_USER_MIN            = 0x1000000000ull;
-#endif
 static constexpr uint64_t HOST_USER_MAX = 0xfbffffffffull;
 
 static bool GuestFreeRangeContains(uint64_t base, uint64_t range_size, uint64_t candidate,
@@ -18,12 +13,6 @@ static bool GuestFreeRangeContains(uint64_t base, uint64_t range_size, uint64_t 
 	return candidate <= range_end && size <= range_end - candidate;
 }
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-static bool CoalescePlaceholders(uint64_t vaddr, uint64_t size) {
-	return VirtualFree(reinterpret_cast<void*>(vaddr), size,
-	                   MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0;
-}
-#endif
 
 class GuestBackingStore {
 public:
@@ -36,23 +25,6 @@ public:
 	};
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		m_handle = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
-		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
-		if (m_handle == nullptr) {
-			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
-			     ". Windows commits\n"
-			     "this up front, so the paging file is usually what needs to be larger.\n",
-			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
-		}
-		m_backing_base = static_cast<uint8_t*>(
-		    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
-		if (m_backing_base == nullptr) {
-			EXIT("direct-memory backing: writable alias failed: 0x%08" PRIx32 "\n",
-			     static_cast<uint32_t>(GetLastError()));
-		}
-#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if KYTY_GEM_BACKING_SUPPORTED
 		// Opt-in (Linux only, default off): back guest memory with amdgpu GEM buffers so every
 		// mapping is GPU-mappable later at the same virtual address. Falls back to the memfd below.
@@ -73,19 +45,7 @@ public:
 			           "falling back to memfd\n");
 		}
 #endif
-#if defined(__APPLE__)
-		{
-			char shm_name[64];
-			snprintf(shm_name, sizeof(shm_name), "/kyty-dm-%d-%llx", static_cast<int>(getpid()),
-			         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(this)));
-			m_fd = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
-			if (m_fd >= 0) {
-				shm_unlink(shm_name);
-			}
-		}
-#else
 		m_fd = static_cast<int>(syscall(SYS_memfd_create, "KytyDirectMemory", 0));
-#endif
 		if (m_fd < 0) {
 			EXIT("direct-memory backing: shared fd creation failed: %d\n", errno);
 		}
@@ -98,7 +58,6 @@ public:
 			EXIT("direct-memory backing: writable alias failed: %d\n", errno);
 		}
 		m_backing_base = static_cast<uint8_t*>(backing);
-#endif
 	}
 
 	// Guest views outlive the alias and the handle; the address-space owner releases them.
@@ -106,10 +65,6 @@ public:
 		for (auto& bucket: m_pages) {
 			delete[] bucket.load(std::memory_order_relaxed);
 		}
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		UnmapViewOfFile(m_backing_base);
-		CloseHandle(m_handle);
-#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_gem != nullptr) {
 			delete m_gem; // owns the alias and the GEM buffers
@@ -120,7 +75,6 @@ public:
 			munmap(m_backing_base, m_size);
 			close(m_fd);
 		}
-#endif
 	}
 
 	KYTY_CLASS_NO_COPY(GuestBackingStore);
@@ -221,35 +175,15 @@ public:
 			callback(vaddr, size);
 		}
 #endif
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		if (!ReplacePlaceholderView(vaddr, size, backing_offset, mode, failure_reason)) {
-			return false;
-		}
-#else
 		if (!MapView(vaddr, size, backing_offset, mode, failure_reason)) {
 			return false;
 		}
-#endif
 		StorePages(vaddr, size, backing_offset);
 		return true;
 	}
 
 	// The caller validated the span; failing here is an emulator fault.
 	void Unmap(uint64_t vaddr, uint64_t size) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		const auto end   = vaddr + size;
-		uint64_t   views = 0;
-		for (auto current = vaddr; current < end; ++views) {
-			const auto view     = QueryView(current);
-			const auto part_end = std::min(end, view.base + view.size);
-			UnmapOne(view, current, part_end - current);
-			current = part_end;
-		}
-		// Each unmapped file view becomes a separate Windows placeholder. The address-space owner
-		// records this contiguous guest span as one free range, so normalize fragmented backing
-		// views into one placeholder before publishing it there.
-		EXIT_IF(views > 1 && !CoalescePlaceholders(vaddr, size));
-#else
 		// Replace only the requested range so concurrent accesses and GPU watch
 		// protections on the surviving mappings remain intact.
 		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(vaddr), size));
@@ -259,7 +193,6 @@ public:
 			const bool unmapped = m_gem->UnbindView(vaddr, size);
 			if (Libs::Graphics::NativeGpu::GemBacking::StrictPrtFenceWanted()) EXIT_IF(!unmapped);
 		}
-#endif
 #endif
 	}
 
@@ -333,124 +266,6 @@ private:
 		}
 	}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	static DWORD GetProtect(VirtualMemory::Mode mode) {
-		switch (mode) {
-			case VirtualMemory::Mode::Read: return PAGE_READONLY;
-			case VirtualMemory::Mode::Write:
-			case VirtualMemory::Mode::ReadWrite: return PAGE_READWRITE;
-			case VirtualMemory::Mode::Execute: return PAGE_EXECUTE;
-			case VirtualMemory::Mode::ExecuteRead: return PAGE_EXECUTE_READ;
-			case VirtualMemory::Mode::ExecuteWrite:
-			case VirtualMemory::Mode::ExecuteReadWrite: return PAGE_EXECUTE_READWRITE;
-			case VirtualMemory::Mode::NoAccess:
-			default: return PAGE_NOACCESS;
-		}
-	}
-
-	// Collects the page runs of the span whose protection differs from the view's mode.
-	static void QueryProtections(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
-	                             std::vector<MEMORY_BASIC_INFORMATION>* out) {
-		const auto end = vaddr + size;
-		for (auto addr = vaddr; addr < end;) {
-			MEMORY_BASIC_INFORMATION info {};
-			EXIT_IF(VirtualQuery(reinterpret_cast<void*>(addr), &info, sizeof(info)) == 0);
-			info.RegionSize = std::min<SIZE_T>(info.RegionSize, end - addr);
-			if (info.Protect != GetProtect(mode)) {
-				out->push_back(info);
-			}
-			addr += info.RegionSize;
-		}
-	}
-
-	static bool ApplyProtection(void* ptr, uint64_t size, DWORD protect) {
-		DWORD old_protect = 0;
-		return VirtualProtect(ptr, size, protect, &old_protect) != 0;
-	}
-
-	static bool SplitPlaceholder(uint64_t vaddr, uint64_t size) {
-		return VirtualFree(reinterpret_cast<void*>(vaddr), size,
-		                   MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
-	}
-
-	struct View {
-		uint64_t base    = 0;
-		uint64_t size    = 0;
-		DWORD    protect = 0;
-	};
-
-	// The OS records a view as the regions sharing its allocation base; guest and tracker
-	// protections split it into several.
-	static View QueryView(uint64_t vaddr) {
-		MEMORY_BASIC_INFORMATION info {};
-		EXIT_IF(VirtualQuery(reinterpret_cast<void*>(vaddr), &info, sizeof(info)) == 0 ||
-		        info.Type != MEM_MAPPED);
-		View view {reinterpret_cast<uint64_t>(info.AllocationBase), 0, info.AllocationProtect};
-		auto end = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
-		while (VirtualQuery(reinterpret_cast<void*>(end), &info, sizeof(info)) != 0 &&
-		       reinterpret_cast<uint64_t>(info.AllocationBase) == view.base) {
-			end += info.RegionSize;
-		}
-		view.size = end - view.base;
-		return view;
-	}
-
-	void UnmapOne(const View& view, uint64_t vaddr, uint64_t size) {
-		const uint64_t offset     = uint64_t {LoadPage(view.base >> PageBits) - 1u} << PageBits;
-		const uint64_t left_size  = vaddr - view.base;
-		const uint64_t right_addr = vaddr + size;
-		const uint64_t right_size = view.base + view.size - right_addr;
-		// Survivors are re-mapped read-write, executable if the view was, and the protections guest
-		// mprotect and write tracking set on them are re-applied afterwards.
-		const auto mode =
-		    (view.protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0
-		        ? VirtualMemory::Mode::ExecuteReadWrite
-		        : VirtualMemory::Mode::ReadWrite;
-		std::vector<MEMORY_BASIC_INFORMATION> protections;
-		QueryProtections(view.base, left_size, mode, &protections);
-		QueryProtections(right_addr, right_size, mode, &protections);
-
-		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(view.base), view.size));
-		ClearPages(vaddr, size);
-		EXIT_IF(left_size != 0 && !SplitPlaceholder(view.base, left_size));
-		EXIT_IF(right_size != 0 && !SplitPlaceholder(vaddr, size));
-		EXIT_IF(left_size != 0 && !MapFixed(view.base, left_size, offset, mode));
-		EXIT_IF(right_size != 0 &&
-		        !MapFixed(right_addr, right_size, offset + (right_addr - view.base), mode));
-		for (const auto& info: protections) {
-			EXIT_IF(!ApplyProtection(info.BaseAddress, info.RegionSize, info.Protect));
-		}
-	}
-
-	bool ReplacePlaceholderView(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
-	                            VirtualMemory::Mode mode, FailureReason* failure_reason) {
-		const DWORD map_protect =
-		    mode == VirtualMemory::Mode::NoAccess ? PAGE_READWRITE : GetProtect(mode);
-		void* ptr =
-		    MapViewOfFile3(m_handle, GetCurrentProcess(), reinterpret_cast<void*>(vaddr),
-		                   backing_offset, size, MEM_REPLACE_PLACEHOLDER, map_protect, nullptr, 0);
-		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
-			if (ptr != nullptr) {
-				UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
-			}
-			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
-			return false;
-		}
-
-		if (mode == VirtualMemory::Mode::NoAccess && !ApplyProtection(ptr, size, PAGE_NOACCESS)) {
-			UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
-			SetFailure(failure_reason, FailureReason::ProtectFailed);
-			return false;
-		}
-		return true;
-	}
-
-	static bool UnmapViewPreservePlaceholder(void* vaddr, uint64_t /*size*/) {
-		return UnmapViewOfFile2(GetCurrentProcess(), vaddr, MEM_PRESERVE_PLACEHOLDER) != 0;
-	}
-
-	HANDLE m_handle = nullptr;
-#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	static int GetProtect(VirtualMemory::Mode mode) {
 		switch (mode) {
 			case VirtualMemory::Mode::Read: return PROT_READ;
@@ -502,7 +317,6 @@ private:
 #if KYTY_GEM_BACKING_SUPPORTED
 	Libs::Graphics::NativeGpu::GemBacking* m_gem = nullptr;
 #endif
-#endif
 
 	uint8_t*                                                     m_backing_base = nullptr;
 	uint64_t                                                     m_size         = 0;
@@ -515,11 +329,6 @@ private:
 class GuestAddressSpace {
 public:
 	explicit GuestAddressSpace(uint64_t backing_size) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		SYSTEM_INFO info {};
-		GetSystemInfo(&info);
-		m_granularity = info.dwAllocationGranularity;
-#endif
 		ReserveGuestRegions();
 		m_backing = new GuestBackingStore(backing_size);
 	}
@@ -527,37 +336,9 @@ public:
 	~GuestAddressSpace() {
 		delete m_backing;
 		m_backing = nullptr;
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		for (const auto& [start, size]: m_owned) {
-			const auto end     = start + size;
-			auto       current = start;
-			while (current < end) {
-				MEMORY_BASIC_INFORMATION info {};
-				EXIT_IF(VirtualQuery(reinterpret_cast<const void*>(current), &info, sizeof(info)) ==
-				        0);
-				const auto region_start = reinterpret_cast<uint64_t>(info.BaseAddress);
-				const auto region_end   = region_start + static_cast<uint64_t>(info.RegionSize);
-				if (info.Type == MEM_MAPPED) {
-					EXIT_IF(UnmapViewOfFile2(GetCurrentProcess(), info.AllocationBase,
-					                         MEM_PRESERVE_PLACEHOLDER) == 0);
-					continue;
-				}
-				if (info.State == MEM_COMMIT) {
-					EXIT_IF(VirtualFree(reinterpret_cast<void*>(region_start), info.RegionSize,
-					                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0);
-					continue;
-				}
-				if (info.State == MEM_RESERVE) {
-					EXIT_IF(VirtualFree(info.AllocationBase, 0, MEM_RELEASE) == 0);
-				}
-				current = region_end;
-			}
-		}
-#else
 		for (const auto& [start, size]: m_owned) {
 			munmap(reinterpret_cast<void*>(start), size);
 		}
-#endif
 	}
 
 	KYTY_CLASS_NO_COPY(GuestAddressSpace);
@@ -657,11 +438,7 @@ public:
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	                VirtualMemory::Mode               mode,
 	                GuestBackingStore::FailureReason* failure_reason = nullptr) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		const bool replacing = ContainsMappedUnlocked(vaddr, size, MappingType::Backing);
-#else
-		constexpr bool replacing = false;
-#endif
 		if (!replacing && !ConsumeUnlocked(vaddr, size)) {
 			if (failure_reason != nullptr) {
 				*failure_reason = GuestBackingStore::FailureReason::AddressRangeUnavailable;
@@ -711,27 +488,12 @@ public:
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		auto* ptr = VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(vaddr), size,
-		                          MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-		                          GetProtect(host_mode), nullptr, 0);
-		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
-			if (ptr != nullptr) {
-				VirtualFree(ptr, 0, MEM_RELEASE);
-			}
-			AddFreeUnlocked(vaddr, size);
-			return false;
-		}
-		AddMappedUnlocked(vaddr, size, MappingType::Private);
-		return true;
-#else
 		if (VirtualMemory::Protect(vaddr, size, host_mode)) {
 			AddMappedUnlocked(vaddr, size, MappingType::Private);
 			return true;
 		}
 		AddFreeUnlocked(vaddr, size);
 		return false;
-#endif
 	}
 
 	bool ReleaseCommitted(uint64_t vaddr, uint64_t size) {
@@ -750,18 +512,9 @@ public:
 			regions.emplace_back(current, part_end - current);
 			current = part_end;
 		}
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		for (const auto& [region_vaddr, region_size]: regions) {
-			EXIT_IF(VirtualFree(reinterpret_cast<void*>(region_vaddr), region_size,
-			                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0);
-		}
-		// ReleaseCommitted also publishes the aggregate span as one logical free range.
-		EXIT_IF(regions.size() > 1 && !CoalescePlaceholders(vaddr, size));
-#else
 		for (const auto& [region_vaddr, region_size]: regions) {
 			RestorePlaceholder(region_vaddr, region_size);
 		}
-#endif
 		RemoveMappedUnlocked(vaddr, size);
 		AddFreeUnlocked(vaddr, size);
 		return true;
@@ -929,21 +682,6 @@ private:
 		}
 	}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	static DWORD GetProtect(VirtualMemory::Mode mode) {
-		switch (mode) {
-			case VirtualMemory::Mode::Read: return PAGE_READONLY;
-			case VirtualMemory::Mode::Write:
-			case VirtualMemory::Mode::ReadWrite: return PAGE_READWRITE;
-			case VirtualMemory::Mode::Execute: return PAGE_EXECUTE;
-			case VirtualMemory::Mode::ExecuteRead: return PAGE_EXECUTE_READ;
-			case VirtualMemory::Mode::ExecuteWrite:
-			case VirtualMemory::Mode::ExecuteReadWrite: return PAGE_EXECUTE_READWRITE;
-			case VirtualMemory::Mode::NoAccess:
-			default: return PAGE_NOACCESS;
-		}
-	}
-#endif
 
 	void ReserveGuestRegions() {
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
@@ -952,43 +690,6 @@ private:
 		    {kExtendedMemoryBase, kExtendedMemoryBase + kExtendedMemorySize},
 		}};
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		constexpr uint64_t MinimumRegionSize = 0x1000000;
-		const auto         process           = GetCurrentProcess();
-		for (const auto& [guest_start, guest_end]: regions) {
-			auto next_addr = guest_start;
-			while (next_addr < guest_end) {
-				MEMORY_BASIC_INFORMATION info {};
-				if (VirtualQuery(reinterpret_cast<const void*>(next_addr), &info, sizeof(info)) == 0) {
-					EXIT("failed to inspect guest address space at 0x%016" PRIx64 "\n", next_addr);
-				}
-
-				const auto region_base = reinterpret_cast<uint64_t>(info.BaseAddress);
-				const auto region_end = std::min<uint64_t>(
-				    guest_end, region_base + static_cast<uint64_t>(info.RegionSize));
-				const auto reserve_start =
-				    AlignUp(std::max(region_base, guest_start), m_granularity);
-				const auto reserve_end = AlignDown(region_end, m_granularity);
-
-				if (info.State == MEM_FREE && reserve_end > reserve_start &&
-				    reserve_end - reserve_start > MinimumRegionSize) {
-					auto* ptr = VirtualAlloc2(
-					    process, reinterpret_cast<void*>(reserve_start), reserve_end - reserve_start,
-					    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
-					if (reinterpret_cast<uint64_t>(ptr) != reserve_start) {
-						EXIT("failed to reserve guest address space at 0x%016" PRIx64
-						     ", size 0x%016" PRIx64 "\n",
-						     reserve_start, reserve_end - reserve_start);
-					}
-					AddFreeUnlocked(reserve_start, reserve_end - reserve_start);
-					m_owned.emplace_back(reserve_start, reserve_end - reserve_start);
-				}
-
-				next_addr = region_end;
-			}
-		}
-#else
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		std::vector<std::pair<uint64_t, uint64_t>> occupied;
 		FILE*                                      maps = fopen("/proc/self/maps", "r");
 		EXIT_IF(maps == nullptr);
@@ -1061,28 +762,6 @@ private:
 				reserve_range(current, region_end);
 			}
 		}
-#else
-		for (const auto& [start, end]: regions) {
-			int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
-#if defined(KYTY_LINKED_GUEST_ADDRESS_SPACE)
-			flags |= MAP_FIXED;
-#elif defined(MAP_FIXED_NOREPLACE)
-			flags |= MAP_FIXED_NOREPLACE;
-#endif
-			void* ptr = mmap(reinterpret_cast<void*>(start), end - start, PROT_NONE, flags, -1, 0);
-			if (ptr == MAP_FAILED || reinterpret_cast<uint64_t>(ptr) != start) {
-				if (ptr != MAP_FAILED) {
-					munmap(ptr, end - start);
-				}
-				EXIT("failed to reserve guest address space at 0x%016" PRIx64
-				     ", size 0x%016" PRIx64 "\n",
-				     start, end - start);
-			}
-			AddFreeUnlocked(start, end - start);
-			m_owned.emplace_back(start, end - start);
-		}
-#endif
-#endif
 	}
 
 	uint64_t FindFreeAlignedUnlocked(uint64_t search_start, uint64_t search_end, uint64_t size,
@@ -1120,34 +799,11 @@ private:
 		const auto end  = it->first + it->second;
 		if (base != vaddr) {
 			const auto left_size = vaddr - base;
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-			if (VirtualFree(reinterpret_cast<void*>(base), left_size,
-			                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0) {
-				LOGF_COLOR(Log::Color::Red,
-				           "\t guest placeholder split failed: base=0x%016" PRIx64
-				           " size=0x%016" PRIx64 " requested=0x%016" PRIx64
-				           " request_size=0x%016" PRIx64 " error=0x%08" PRIx32 "\n",
-				           base, end - base, vaddr, size, static_cast<uint32_t>(GetLastError()));
-				return false;
-			}
-#endif
 			it->second = left_size;
 			it         = m_free.emplace(vaddr, end - vaddr).first;
 		}
 
 		if (it->second != size) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-			if (VirtualFree(reinterpret_cast<void*>(it->first), size,
-			                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0) {
-				LOGF_COLOR(Log::Color::Red,
-				           "\t guest placeholder split failed: base=0x%016" PRIx64
-				           " size=0x%016" PRIx64 " requested=0x%016" PRIx64
-				           " request_size=0x%016" PRIx64 " error=0x%08" PRIx32 "\n",
-				           it->first, it->second, vaddr, size,
-				           static_cast<uint32_t>(GetLastError()));
-				return false;
-			}
-#endif
 			const auto right_start = it->first + size;
 			const auto right_size  = it->second - size;
 			it->second             = size;
@@ -1183,29 +839,17 @@ private:
 		}
 
 		if (base != it->first || end != it->first + it->second) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-			if (CoalescePlaceholders(base, end - base)) {
-				m_free.erase(first, last);
-				m_free.emplace(base, end - base);
-			}
-#else
 			m_free.erase(first, last);
 			m_free.emplace(base, end - base);
-#endif
 		}
 	}
 
 	void RestorePlaceholder(uint64_t vaddr, uint64_t size) {
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 		// The address remains owned for the process lifetime; MAP_FIXED only replaces one of our
 		// mappings and never acquires a new guest address.
 		void* ptr = mmap(reinterpret_cast<void*>(vaddr), size, PROT_NONE,
 		                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 		EXIT_IF(ptr == MAP_FAILED);
-#else
-		(void)vaddr;
-		(void)size;
-#endif
 	}
 
 	std::map<uint64_t, uint64_t>               m_free;

@@ -5,10 +5,8 @@
 #include <cstdlib>
 #include <string>
 
-#if defined(__linux__)
 #include <sys/utsname.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::Graphics::NativeGpu {
 
@@ -17,7 +15,6 @@ namespace Libs::Graphics::NativeGpu {
 // KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is set up.
 namespace {
 
-#if defined(__linux__)
 std::string ReadLine(const std::string& path) {
 	std::string line;
 	if (std::FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
@@ -58,7 +55,6 @@ bool PrintSystem(const std::string& device_dir) {
 	             recommended ? "recommended" : "NOT the recommended one");
 	return recommended;
 }
-#endif
 
 } // namespace
 
@@ -66,7 +62,6 @@ bool PrintSystem(const std::string& device_dir) {
 // (1002:13da). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are set already;
 // KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is set up.
 void ApplyNativeDefaults() {
-#if defined(__linux__)
 	for (int card = 0; card < 16; card++) {
 		const std::string dir    = "/sys/class/drm/card" + std::to_string(card) + "/device/";
 		const unsigned    device = std::strtoul(ReadLine(dir + "device").c_str(), nullptr, 16);
@@ -92,7 +87,6 @@ void ApplyNativeDefaults() {
 		std::fprintf(stderr, "native GPU: %s (1002:%04x), native mode on (KYTY_NATIVE_GPU=0 turns it off)\n", name, device);
 		return;
 	}
-#endif
 }
 
 } // namespace Libs::Graphics::NativeGpu

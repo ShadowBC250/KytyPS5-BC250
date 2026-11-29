@@ -23,9 +23,7 @@
 #include <deque>
 #include <map>
 #include <vector>
-#ifdef __linux__
 #include <fcntl.h>
-#endif
 
 namespace Libs {
 
@@ -313,12 +311,8 @@ static std::filesystem::path transaction_root() {
 
 // Enable this for titles that rely on save-data rollback.
 static bool transactions_enabled() {
-#ifdef __linux__
 	const char* value = std::getenv("KYTY_SAVEDATA_TRANSACTIONS");
 	return value != nullptr && std::strcmp(value, "1") == 0;
-#else
-	return false;
-#endif
 }
 
 // Under g_mount_mutex: copies `directory` aside (SAVE_DATA_ERROR_INTERNAL: no copy; Prepare still succeeds). A mount
@@ -331,15 +325,11 @@ static int begin_transaction(int32_t resource, const std::string& mount_point, c
 	std::error_code error;
 	std::filesystem::create_directories(transaction_root(), error);
 	if (error) return SAVE_DATA_ERROR_INTERNAL;
-#ifdef __linux__
 	std::string snapshot = (transaction_root() / "snapshot-XXXXXX").string();
 	if (mkdtemp(snapshot.data()) == nullptr) {
 		return SAVE_DATA_ERROR_INTERNAL;
 	}
 	transaction.snapshot = snapshot;
-#else
-	return SAVE_DATA_ERROR_INTERNAL;
-#endif
 	std::filesystem::copy(directory, transaction.snapshot,
 	                      std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks, error);
 	if (error) {
@@ -375,7 +365,6 @@ static SaveDataTransactions::iterator commit_transaction(SaveDataTransactions::i
 // Exchange the two directories atomically so a crash during rollback cannot leave the save path empty.
 static int cancel_transaction(SaveDataTransactions::iterator* it) {
 	const auto& transaction = (*it)->second;
-#ifdef __linux__
 	if (renameat2(AT_FDCWD, transaction.snapshot.c_str(), AT_FDCWD, transaction.directory.c_str(), RENAME_EXCHANGE) != 0) {
 		const int error = errno;
 		std::fprintf(stderr, "SaveData: cancel of the update of %s kept the update (%s)\n", transaction.directory.string().c_str(),
@@ -383,7 +372,6 @@ static int cancel_transaction(SaveDataTransactions::iterator* it) {
 		*it = g_transactions.erase(*it);
 		return SAVE_DATA_ERROR_INTERNAL;
 	}
-#endif
 	*it = commit_transaction(*it);
 	return OK;
 }

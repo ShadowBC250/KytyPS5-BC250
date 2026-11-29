@@ -228,10 +228,8 @@ void FileDescriptors::DeleteDescriptor(int d) {
 	EXIT_IF(m_files[index] == nullptr);
 	EXIT_IF(m_files[index]->opened);
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 	// Close host files opened before a failed descriptor setup.
 	m_files[index]->f.Close();
-#endif
 
 	delete m_files[index];
 	m_files[index] = nullptr;
@@ -323,7 +321,6 @@ bool MountPoints::IsMountPoint(const std::string& point) {
 	                           [&point](const MountPair& p) { return p.point == point; });
 }
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 // Resolve guest paths case-insensitively on case-sensitive hosts.
 static std::filesystem::path ResolvePathIgnoringCase(const std::filesystem::path& path) {
 	std::error_code ec;
@@ -368,11 +365,6 @@ static std::filesystem::path ResolvePathIgnoringCase(const std::filesystem::path
 
 	return resolved;
 }
-#else
-static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_path) {
-	return relative_path.find_first_of("<>:\"|?*") != std::string::npos;
-}
-#endif
 
 std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name, bool* read_only) {
 	Common::LockGuard lock(m_mutex);
@@ -399,14 +391,7 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name, 
 			return p.dir / native_rel_path;
 		}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
-			::printf("FileSystem: Windows-incompatible guest filename: %s\n", mounted_name.c_str());
-		}
-		return p.dir / native_rel_path;
-#else
 		return ResolvePathIgnoringCase(p.dir / native_rel_path);
-#endif
 	}
 
 	// Unmounted guest paths must not fall through to the host filesystem.

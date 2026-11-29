@@ -1,8 +1,5 @@
 #include "common/common.h"
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_LINUX
-// #error "KYTY_PLATFORM != KYTY_PLATFORM_LINUX"
-#else
 
 #include "common/platform/sysFileIO.h"
 
@@ -19,13 +16,8 @@ struct sys_file_t {
 };
 
 // Darwin uses BSD timestamp member names.
-#if defined(__APPLE__)
-#define KYTY_STAT_ATIME_NS(st) ((st).st_atimespec.tv_nsec)
-#define KYTY_STAT_MTIME_NS(st) ((st).st_mtimespec.tv_nsec)
-#else
 #define KYTY_STAT_ATIME_NS(st) ((st).st_atim.tv_nsec)
 #define KYTY_STAT_MTIME_NS(st) ((st).st_mtim.tv_nsec)
-#endif
 
 static std::filesystem::path get_internal_name(const std::filesystem::path& name) {
 	return name.empty() || name.is_absolute() ? name : (std::filesystem::path(".") / name);
@@ -258,4 +250,3 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
-#endif

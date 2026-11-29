@@ -217,16 +217,8 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 		check_feature(min_lod.minLod, "image view minLod");
 
 		check_feature(clip_control.depthClipControl, "depthClipControl");
-#if defined(__APPLE__)
-		if (clip_enable.depthClipEnable != VK_TRUE) {
-			LOGF("depthClipEnable is not supported\n");
-		}
-#else
 		check_feature(clip_enable.depthClipEnable, "depthClipEnable");
-#endif
-#if !defined(__APPLE__)
 		check_feature(device_features2.features.depthClamp, "depthClamp");
-#endif
 
 		check_feature(features12.samplerMirrorClampToEdge, "samplerMirrorClampToEdge");
 		check_feature(features11.storageBuffer16BitAccess, "storageBuffer16BitAccess");
@@ -265,13 +257,7 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 
 		check_feature(device_features2.features.samplerAnisotropy, "samplerAnisotropy");
 		check_feature(device_features2.features.robustBufferAccess, "robustBufferAccess");
-#if defined(__APPLE__)
-		if (device_features2.features.depthBounds != VK_TRUE) {
-			LOGF("depthBounds is not supported\n");
-		}
-#else
 		check_feature(device_features2.features.depthBounds, "depthBounds");
-#endif
 		check_feature(device_features2.features.shaderStorageImageWriteWithoutFormat,
 		              "shaderStorageImageWriteWithoutFormat");
 
@@ -410,7 +396,6 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-#if defined(__linux__)
 	// Importing the BC-250 native path's buffers (dma-bufs) for zero-copy presentation.
 	if (HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
@@ -418,7 +403,6 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 		graphics.dma_buf_import_enabled = true;
 	}
-#endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
@@ -580,10 +564,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.fragmentStoresAndAtomics = VK_TRUE;
 	device_features.samplerAnisotropy        = VK_TRUE;
 	device_features.robustBufferAccess       = VK_TRUE;
-#if !defined(__APPLE__)
 	device_features.depthBounds = VK_TRUE; // unsupported by MoltenVK
 	device_features.depthClamp  = VK_TRUE;
-#endif
 	device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
 	device_features.shaderStorageImageMultisample =
 	    supported2.features.shaderStorageImageMultisample;
@@ -671,15 +653,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!workgroup_layout.workgroupMemoryExplicitLayout) {
 		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
 	}
-#if defined(__APPLE__)
-	// MoltenVK lacks these extensions (see CreateVulkan).
-	create.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
-	create.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
-#else
 	if (!barycentric_supported) {
 		create.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
 	}
-#endif
 	if (!graphics.mesh_shader_enabled) create.unlink<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
 	if (!graphics.attachment_feedback_loop_enabled) {
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
@@ -939,18 +915,6 @@ void WindowContext::CreateVulkan() {
 
 	vk::InstanceCreateInfo inst_info {};
 	inst_info.pNext                   = (r.enable_validation_layers ? &dbg_create_info : nullptr);
-#if defined(__APPLE__)
-	// MoltenVK requires VK_KHR_portability_enumeration + flag to surface
-	// portability devices. Without this, enumeratePhysicalDevices hides the
-	// MoltenVK adapter on some driver versions.
-	if (HasExtension(r.available_extensions, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
-		if (!HasExtension(r.required_extensions, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
-			r.required_extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-		}
-		inst_info.flags |= vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR;
-		LOGF("Vulkan instance: enabled %s\n", VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-	}
-#endif
 	inst_info.pApplicationInfo        = &app_info;
 	inst_info.enabledExtensionCount   = static_cast<uint32_t>(r.required_extensions.size());
 	inst_info.ppEnabledExtensionNames = r.required_extensions.data();
@@ -981,13 +945,7 @@ void WindowContext::CreateVulkan() {
 	    VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
 	    VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, "VK_KHR_maintenance1"};
 
-#if defined(__APPLE__)
-	// MoltenVK lacks VK_EXT_depth_clip_enable; the renderer falls back to default depth clipping
-	// on macOS. It also requires VK_KHR_portability_subset per the Vulkan portability spec.
-	device_extensions.push_back("VK_KHR_portability_subset");
-#else
 	device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-#endif
 
 	if (Config::SpirvDebugPrintfEnabled()) {
 		device_extensions.push_back(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME);

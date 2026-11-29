@@ -6,11 +6,7 @@
 // amdgpu GEM backing for guest "physical" memory on the BC-250 native GPU backend. Only real
 // Linux with the amdgpu uAPI headers has it; everywhere else this compiles to an empty header so
 // the opt-in hook in src/kernel/memoryAddressSpace.inc keeps upstream behaviour unchanged.
-#if defined(__linux__) && !defined(__APPLE__)
 #define KYTY_GEM_BACKING_SUPPORTED 1
-#else
-#define KYTY_GEM_BACKING_SUPPORTED 0
-#endif
 
 #if KYTY_GEM_BACKING_SUPPORTED
 

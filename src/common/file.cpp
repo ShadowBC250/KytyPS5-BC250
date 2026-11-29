@@ -15,14 +15,6 @@
 // IWYU pragma: no_include <fileapi.h>
 // IWYU pragma: no_include <windows.h>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#ifdef CreateDirectory
-#undef CreateDirectory
-#endif
-#ifdef DeleteFile
-#undef DeleteFile
-#endif
-#endif
 
 namespace Common {
 

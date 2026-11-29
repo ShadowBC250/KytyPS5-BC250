@@ -189,10 +189,8 @@ static void PrintAbortPointerArrayCandidate(const char* name, uint64_t addr) {
 	uint64_t rbp = 0;
 	uint64_t rsp = 0;
 	// This assembly is x86-64-specific, not Windows-specific.
-#if defined(__x86_64__) || defined(_M_X64)
 	asm volatile("movq %%rbp, %0" : "=r"(rbp));
 	asm volatile("movq %%rsp, %0" : "=r"(rsp));
-#endif
 
 	const auto ret = reinterpret_cast<uint64_t>(__builtin_return_address(0));
 
@@ -379,15 +377,9 @@ static KYTY_SYSV_ABI GuestTm* libc_gmtime(const int64_t* timer) {
 	std::tm              host_result {};
 	const auto           t = static_cast<std::time_t>(*timer);
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (_gmtime64_s(&host_result, &t) != 0) {
-		return nullptr;
-	}
-#else
 	if (gmtime_r(&t, &host_result) == nullptr) {
 		return nullptr;
 	}
-#endif
 
 	result = ToGuestTm(host_result);
 	return &result;
@@ -402,15 +394,9 @@ static KYTY_SYSV_ABI GuestTm* libc_localtime(const int64_t* timer) {
 	std::tm              host_result {};
 	const auto           t = static_cast<std::time_t>(*timer);
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (_localtime64_s(&host_result, &t) != 0) {
-		return nullptr;
-	}
-#else
 	if (localtime_r(&t, &host_result) == nullptr) {
 		return nullptr;
 	}
-#endif
 
 	result = ToGuestTm(host_result);
 	return &result;
@@ -423,11 +409,7 @@ static KYTY_SYSV_ABI int64_t libc_mktime(GuestTm* timeptr) {
 
 	auto host_time = ToHostTm(*timeptr);
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	const auto result = static_cast<int64_t>(_mktime64(&host_time));
-#else
 	const auto result = static_cast<int64_t>(std::mktime(&host_time));
-#endif
 
 	*timeptr = ToGuestTm(host_time);
 	return result;
@@ -449,11 +431,9 @@ static KYTY_SYSV_ABI void catchReturnFromMain(int status) {
 	uint64_t ret_addr = reinterpret_cast<uint64_t>(__builtin_return_address(0));
 	uint64_t rsp      = 0;
 	uint64_t rbp      = 0;
-#if defined(__x86_64__) || defined(_M_X64)
 	asm volatile("movq %%rsp, %0\n\t"
 	             "movq %%rbp, %1\n\t"
 	             : "=r"(rsp), "=r"(rbp));
-#endif
 
 	LOGF("\t status     = %d\n"
 	     "\t ret_addr   = 0x%016" PRIx64 "\n"

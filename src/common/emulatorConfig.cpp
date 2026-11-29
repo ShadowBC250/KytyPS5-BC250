@@ -273,11 +273,6 @@ const std::string& GetLaunchActivity() {
 	return g_config->launch_activity;
 }
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-bool RedZoneProtectionEnabled() {
-	return g_config->red_zone_protection_enabled;
-}
-#endif
 
 const Keymap& GetKeymap() {
 	return g_config->keymap;

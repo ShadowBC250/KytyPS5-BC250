@@ -4,10 +4,8 @@
 
 #include <bit>
 #include <cstdlib>
-#if defined(__linux__)
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
@@ -544,7 +542,6 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 }
 
 Buffer* BufferCache::ObtainNativeImageSource(uint64_t vaddr, uint64_t size) {
-#if defined(__linux__)
 	std::vector<NativeGpu::NativeDmabufPiece> pieces;
 	if (!m_graphics.dma_buf_import_enabled || !NativeGpu::ShadowDmabufPieces(vaddr, size, pieces)) {
 		return nullptr;
@@ -642,11 +639,6 @@ Buffer* BufferCache::ObtainNativeImageSource(uint64_t vaddr, uint64_t size) {
 	dependency.pBufferMemoryBarriers = &after;
 	command.pipelineBarrier2(dependency);
 	return m_native_mirror.get();
-#else
-	(void)vaddr;
-	(void)size;
-	return nullptr;
-#endif
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {

@@ -13,9 +13,6 @@
 #include <string>
 #include <string_view>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <windows.h>
-#endif
 
 namespace Libs::Graphics::Dlss {
 namespace {
@@ -75,19 +72,7 @@ void Warn(std::string_view text) {
 }
 
 void OpenCore() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	// The driver's service install records its folder.
-	wchar_t folder[MAX_PATH];
-	DWORD   size = sizeof(folder);
-	if (RegGetValueW(HKEY_LOCAL_MACHINE,
-	                 L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Parameters\\NGXCore",
-	                 L"NGXPath", RRF_RT_REG_SZ, nullptr, folder, &size) == ERROR_SUCCESS) {
-		g_module = SDL_LoadObject(
-		    Common::PathToString(std::filesystem::path(folder) / L"_nvngx.dll").c_str());
-	}
-#else
 	g_module = SDL_LoadObject("libnvidia-ngx.so.1");
-#endif
 }
 
 void CloseCore() {

@@ -35,10 +35,6 @@
 #include <vector>
 #include <vulkan/vk_platform.h>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <dxgi1_6.h>
-#include <wrl/client.h>
-#endif
 
 #include "stb_image.h"
 
@@ -144,46 +140,7 @@ DisplayLuminance               g_luminance;
 
 } // namespace
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-// A factory caches output descriptions, so each query creates a new one.
-static bool GetOutputDesc(HMONITOR monitor, DXGI_OUTPUT_DESC1* desc) {
-	Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-	Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-	Microsoft::WRL::ComPtr<IDXGIOutput>   output;
-	Microsoft::WRL::ComPtr<IDXGIOutput6>  output6;
-	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-		return false;
-	}
-	for (UINT a = 0; factory->EnumAdapters1(a, &adapter) == S_OK; a++) {
-		for (UINT o = 0; adapter->EnumOutputs(o, &output) == S_OK; o++) {
-			if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(desc)) &&
-			    desc->Monitor == monitor) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-// The DXGI values include the monitor's calibration profile when one exists.
-static void RefreshDisplayLuminance(SDL_Window* window) {
-	auto* hwnd = static_cast<HWND>(SDL_GetPointerProperty(
-	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-
-	DXGI_OUTPUT_DESC1 desc {};
-	DisplayLuminance  luminance;
-	if (GetOutputDesc(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &desc) &&
-	    desc.MaxLuminance > 0.0f && desc.MaxFullFrameLuminance > 0.0f) {
-		luminance = {desc.MaxFullFrameLuminance, desc.MaxLuminance, desc.MinLuminance};
-	}
-	LOGF("Display luminance: max full frame = %g, max = %g, min = %g nits\n",
-	     luminance.max_full_frame, luminance.max, luminance.min);
-	Common::LockGuard lock(g_luminance_mutex);
-	g_luminance = luminance;
-}
-#else
 static void RefreshDisplayLuminance(SDL_Window* /*window*/) {}
-#endif
 
 constexpr const char* KYTY_SDL_WINDOW_CAPTION = "Game";
 
@@ -221,7 +178,6 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 	     (key.repeat ? "repeat" : ""), key.scan_code, key.key_code, key.mod);
 #endif
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	if (key.down) {
 		switch (key.key_code) {
 			case SDLK_F1:
@@ -245,7 +201,6 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 		}
 	}
 
-#endif
 
 	const bool fullscreen_key_event =
 	    fullscreen_key != SDLK_UNKNOWN && key.key_code == fullscreen_key;
@@ -502,13 +457,6 @@ void WindowContext::ProcessEvent(double time_s) {
 					NativeGpu::ShadowToggleNativeFrames();
 				}
 				return;
-#if defined(__APPLE__)
-			case SDLK_P:
-				if ((event->key.mod & SDL_KMOD_GUI) == 0) {
-					break;
-				}
-				[[fallthrough]];
-#endif
 			case SDLK_F2:
 				if (pressed) {
 					if ((event->key.mod & SDL_KMOD_SHIFT) != 0) {
@@ -800,12 +748,10 @@ static void WindowCreate(WindowContext& context) {
 	int width  = static_cast<int>(context.graphic_ctx.screen_width);
 	int height = static_cast<int>(context.graphic_ctx.screen_height);
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
 	if (Config::RenderDocEnabled()) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
 	}
-#endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}
@@ -813,31 +759,6 @@ static void WindowCreate(WindowContext& context) {
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
 	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
-#if defined(__APPLE__)
-	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
-	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user
-	// override, and fall back to SDL's normal loader search when no bundle is present.
-	if (std::getenv("SDL_VULKAN_LIBRARY") == nullptr) {
-		if (const char* base_path = SDL_GetBasePath(); base_path != nullptr) {
-			const std::string base_path_str = base_path;
-			std::string moltenvk_path = base_path_str + "libMoltenVK.dylib";
-			if (!Common::File::IsFileExisting(moltenvk_path)) {
-				moltenvk_path = base_path_str + "../Frameworks/libMoltenVK.dylib";
-			}
-			if (Common::File::IsFileExisting(moltenvk_path) &&
-			    SDL_setenv_unsafe("SDL_VULKAN_LIBRARY", moltenvk_path.c_str(), 0) == 0) {
-				LOGF("Vulkan loader: %s\n", moltenvk_path.c_str());
-			}
-		}
-	}
-
-	// macOS 26 window chrome (CoreUI asset decode, SwiftUI titlebar) has been observed
-	// throwing NSExceptions under Rosetta during the first CATransaction commit. A
-	// borderless window skips that machinery entirely.
-	if (std::getenv("KYTY_BORDERLESS") != nullptr) {
-		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
-	}
-#endif
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {

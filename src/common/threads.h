@@ -3,10 +3,8 @@
 
 #include "common/common.h"
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <condition_variable>
 #include <mutex>
-#endif
 
 namespace Common {
 
@@ -34,25 +32,11 @@ bool RunAtTopClock(const char* off_env);
 // Recursive.
 class Mutex {
 public:
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	Mutex();
-	~Mutex();
-
-	void Lock();
-	void Unlock();
-
-	KYTY_CLASS_NO_COPY(Mutex);
-
-private:
-	// A CRITICAL_SECTION.
-	alignas(8) unsigned char m_cs[40];
-#else
 	void Lock() { m_mutex.lock(); }
 	void Unlock() { m_mutex.unlock(); }
 
 private:
 	std::recursive_mutex m_mutex;
-#endif
 
 	friend class CondVar;
 };
@@ -63,25 +47,15 @@ public:
 
 	void Wait(Mutex* mutex);
 	bool WaitFor(Mutex* mutex, uint32_t micros);
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	void Signal();
-	void SignalAll();
-#else
 	void Signal() { m_cv.notify_one(); }
 	void SignalAll() { m_cv.notify_all(); }
-#endif
 
 	static void SetWaitPollCallback(wait_poll_func_t callback);
 
 	KYTY_CLASS_NO_COPY(CondVar);
 
 private:
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	// A CONDITION_VARIABLE, whose initial state is zero.
-	void* m_cv = nullptr;
-#else
 	std::condition_variable_any m_cv;
-#endif
 };
 
 class LockGuard {

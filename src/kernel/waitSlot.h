@@ -9,19 +9,12 @@
 #include <cstdint>
 #include <cstdlib>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #define KYTY_WAIT_SLOT_FUTEX 1
-#else
-#include <condition_variable>
-#include <mutex>
-#endif
 
-#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#endif
 
 namespace Libs::LibKernel {
 

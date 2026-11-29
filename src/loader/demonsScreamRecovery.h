@@ -8,17 +8,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && defined(__x86_64__)
 #include <ucontext.h>
 #include <unistd.h>
-#endif
 
 namespace Loader::DemonsScreamRecovery {
 
 // Narrow, opt-in recovery for known PPSA01341 v01.004/v01.007 Scream assertions.
 // This is an audio compatibility experiment, not a cure for invalid audio state.
 // Keep recovery lifetime per *process*, not per ELF/PRX module loaded.
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && defined(__x86_64__)
 inline std::atomic_bool     g_demons_scream_assert_recovery {false};
 inline std::atomic_bool     g_demons_scream_recovery_announced {false};
 inline std::atomic_uint64_t g_demons_scream_assert_count {0};
@@ -95,9 +92,7 @@ inline bool TryRecoverDemonsScreamAssert(const Common::HostException::ExceptionI
         LogScreamRecoveryCount(occurrence);
     return true;
 }
-#endif
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && defined(__x86_64__)
 inline void ConfigureFromEnvironment() {
     // Parse the title and user opt-in once BEFORE installing any signal handler.
     // Do not call getenv or allocate memory in the signal handler.
@@ -115,7 +110,6 @@ inline void ConfigureFromEnvironment() {
                              "1024-per-second runaway guard.\n");
     }
 }
-#endif
 
 } // namespace Loader::DemonsScreamRecovery
 #endif // KYTY_LOADER_DEMONS_SCREAM_RECOVERY_H_

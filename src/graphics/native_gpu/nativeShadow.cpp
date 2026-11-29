@@ -43,11 +43,9 @@
 #include <set>
 #include <tuple>
 #include <unordered_set>
-#if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 #include <unordered_map>
 #include <span>
 #include <string>
@@ -67,9 +65,7 @@
 #include <sys/un.h>
 #include <ucontext.h>
 #include <unistd.h>
-#if defined(__linux__)
 #include <sys/prctl.h>
-#endif
 
 namespace Libs::Graphics::NativeGpu {
 
@@ -8207,9 +8203,7 @@ private:
 	// each to the worker, refused ones too, so every continuation runs. It never takes Shadow's lock and never submits:
 	// the worker finishes each piece of work (Shadow::FinishAcb), pumps and flushes.
 	void WorkAcb() {
-#if defined(__linux__)
 		::prctl(PR_SET_NAME, "kyty-acb-xlate", 0ul, 0ul, 0ul);
-#endif
 		for (;;) {
 			Job job {};
 			{
@@ -8933,9 +8927,7 @@ private:
 
 	void Track() {
 		t_pipeline_thread = true;
-#if defined(__linux__)
 		::prctl(PR_SET_TIMERSLACK, 1ul, 0ul, 0ul, 0ul);
-#endif
 		double     stuck_since = 0.0;
 		double     busy_since  = 0.0; // GPU busy for the flip stats: while tracker points are outstanding
 		const bool audit       = AuditOn();
@@ -9073,9 +9065,7 @@ private:
 	// reads. Most labels have no sleeper: skip the syscall then (~20k per second in ASTRO BOT).
 	static void WakeAddress(uint64_t addr) {
 		if (LibKernel::SyncOnAddress::HasWaiters(reinterpret_cast<void*>(addr))) {
-#if defined(__linux__)
 			syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
-#endif
 		}
 	}
 

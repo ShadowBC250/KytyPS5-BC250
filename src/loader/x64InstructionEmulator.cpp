@@ -11,15 +11,8 @@
 #include <xmmintrin.h>
 #include <cpuid.h>
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#include <windows.h> // IWYU pragma: keep
-#elif defined(__APPLE__)
-#include <sched.h>
-#include <sys/ucontext.h>
-#else
 #include <sched.h>
 #include <ucontext.h>
-#endif
 
 namespace Loader::X64InstructionEmulator {
 
@@ -402,86 +395,6 @@ static ZydisMnemonic ExecuteShaNiInsn(const ShaNiInsn& insn, const XmmWords& src
 
 // Keep instruction semantics shared; only access to the saved host context differs.
 struct Context {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	PCONTEXT native;
-
-	[[nodiscard]] uint64_t Rip() const { return native->Rip; }
-	void                   Advance(size_t length) { native->Rip += length; }
-	[[nodiscard]] void*    Xmm(uint8_t index) const { return &native->Xmm0 + index; }
-
-	[[nodiscard]] auto& Gpr(uint8_t index) const {
-		DWORD64* registers[] = {&native->Rax, &native->Rcx, &native->Rdx, &native->Rbx,
-		                        &native->Rsp, &native->Rbp, &native->Rsi, &native->Rdi,
-		                        &native->R8,  &native->R9,  &native->R10, &native->R11,
-		                        &native->R12, &native->R13, &native->R14, &native->R15};
-		return *registers[index];
-	}
-
-	void ClearUpperYmm(uint8_t index) const {
-		if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
-			return;
-		}
-		DWORD64 features = 0;
-		if (!GetXStateFeaturesMask(native, &features) || (features & XSTATE_MASK_AVX) == 0) {
-			return; // An absent AVX component restores zeroes.
-		}
-		DWORD size = 0;
-		auto* ymm = static_cast<M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
-		if (ymm != nullptr && size >= (index + 1u) * sizeof(M128A)) {
-			ymm[index] = {};
-		}
-	}
-#elif defined(__APPLE__)
-	ucontext_t* native;
-
-	[[nodiscard]] uint64_t Rip() const {
-		return static_cast<uint64_t>(native->uc_mcontext->__ss.__rip);
-	}
-	void Advance(size_t length) {
-		native->uc_mcontext->__ss.__rip += static_cast<uint64_t>(length);
-	}
-	[[nodiscard]] auto& Gpr(uint8_t index) const {
-		auto*     state       = &native->uc_mcontext->__ss;
-		uint64_t* registers[] = {&state->__rax, &state->__rcx, &state->__rdx, &state->__rbx,
-		                         &state->__rsp, &state->__rbp, &state->__rsi, &state->__rdi,
-		                         &state->__r8,  &state->__r9,  &state->__r10, &state->__r11,
-		                         &state->__r12, &state->__r13, &state->__r14, &state->__r15};
-		return *registers[index];
-	}
-	// Darwin names the XMM file __fpu_xmm0..__fpu_xmm15 instead of exposing an array.
-	[[nodiscard]] void* Xmm(uint8_t index) const {
-		auto* fs = &native->uc_mcontext->__fs;
-		switch (index) {
-			case 0: return &fs->__fpu_xmm0;
-			case 1: return &fs->__fpu_xmm1;
-			case 2: return &fs->__fpu_xmm2;
-			case 3: return &fs->__fpu_xmm3;
-			case 4: return &fs->__fpu_xmm4;
-			case 5: return &fs->__fpu_xmm5;
-			case 6: return &fs->__fpu_xmm6;
-			case 7: return &fs->__fpu_xmm7;
-			case 8: return &fs->__fpu_xmm8;
-			case 9: return &fs->__fpu_xmm9;
-			case 10: return &fs->__fpu_xmm10;
-			case 11: return &fs->__fpu_xmm11;
-			case 12: return &fs->__fpu_xmm12;
-			case 13: return &fs->__fpu_xmm13;
-			case 14: return &fs->__fpu_xmm14;
-			case 15: return &fs->__fpu_xmm15;
-			default: return nullptr;
-		}
-	}
-	// The kernel hands AVX threads the longer context that carries YMM[255:128]; a plain SSE
-	// context has no such state to clear.
-	void ClearUpperYmm(uint8_t index) const {
-		if (index >= 16 || native->uc_mcsize < sizeof(_STRUCT_MCONTEXT_AVX64)) {
-			return;
-		}
-		auto* avx = reinterpret_cast<_STRUCT_MCONTEXT_AVX64*>(native->uc_mcontext);
-		auto* ymmh = &avx->__fs.__fpu_ymmh0;
-		ymmh[index] = {};
-	}
-#else
 	ucontext_t* native;
 
 	[[nodiscard]] uint64_t Rip() const {
@@ -524,7 +437,6 @@ struct Context {
 			std::memset(state + 576 + index * 16, 0, 16);
 		}
 	}
-#endif
 
 	void LoadGprs(uint64_t (&gpr)[16]) const {
 		for (uint8_t i = 0; i < 16; ++i) {
@@ -546,7 +458,6 @@ static void LogFirstTrap(const Context& context, ZydisMnemonic mnemonic) {
 	}
 }
 
-#if !defined(__APPLE__)
 
 static bool TryEmulateShaNi(Context& context) {
 	const auto* rip = reinterpret_cast<const uint8_t*>(context.Rip());
@@ -593,7 +504,6 @@ static bool TryEmulateShaNi(Context& context) {
 	return true;
 }
 
-#endif
 
 static bool TryEmulateSse4a(Context& context) {
 	const auto*   rip    = reinterpret_cast<const uint8_t*>(context.Rip());
@@ -737,11 +647,7 @@ static bool TryEmulateMonitorxMwaitx(Context& context) {
 
 	// Approximate AMD MONITORX/MWAITX as no-op/yield.
 	if (rip[2] == 0xfb) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		SwitchToThread();
-#else
 		::sched_yield();
-#endif
 	}
 	LogFirstTrap(context, rip[2] == 0xfb ? ZYDIS_MNEMONIC_MWAITX : ZYDIS_MNEMONIC_MONITORX);
 	context.Advance(3);
@@ -820,22 +726,10 @@ bool TryEmulate(void* native_context) {
 	if (native_context == nullptr) {
 		return false;
 	}
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	Context context {static_cast<PCONTEXT>(native_context)};
-#elif defined(__APPLE__)
-	auto* saved_context = static_cast<ucontext_t*>(native_context);
-	if (saved_context->uc_mcontext == nullptr) {
-		return false;
-	}
-	Context context {saved_context};
-#else
 	Context context {static_cast<ucontext_t*>(native_context)};
-#endif
 	return TryEmulateReciprocalSquareRoot(context) || TryEmulateMonitorxMwaitx(context) ||
 	       TryEmulateSse4a(context) ||
-#if !defined(__APPLE__)
 	       TryEmulateShaNi(context) ||
-#endif
 	       TryEmulateCpuExtensions(context);
 }
 

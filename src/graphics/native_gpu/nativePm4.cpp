@@ -19,10 +19,8 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
-#if defined(__linux__)
 #include <sys/uio.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::Graphics::NativeGpu {
 
@@ -3717,17 +3715,10 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		if (m_lod_read != nullptr) {
 			return m_lod_read(addr, dst, dwords, m_lod_read_user);
 		}
-#if defined(__linux__)
 		struct iovec local  = {dst, dwords * 4};
 		struct iovec remote = {reinterpret_cast<void*>(addr), dwords * 4};
 		const ssize_t n     = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
 		return n > 0 ? static_cast<size_t>(n) / 4 : 0;
-#else
-		(void)addr;
-		(void)dst;
-		(void)dwords;
-		return 0;
-#endif
 	};
 	auto find_refs = [&]() {
 		const bool dispatch = cur_op == IT_DISPATCH_DIRECT || cur_op == IT_DISPATCH_INDIRECT;

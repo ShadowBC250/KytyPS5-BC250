@@ -17,9 +17,7 @@ extern "C" {
 #include <string>
 #include <thread>
 
-#if defined(__linux__)
 #include <dlfcn.h>
-#endif
 
 namespace Libs::Graphics {
 
@@ -246,7 +244,6 @@ int PlayExitVideo(const char* path) {
 }
 
 void MarkGamescopeWindow(SDL_Window* window) {
-#if defined(__linux__)
 	const char* appid = std::getenv("KYTY_GAMESCOPE_APPID");
 	if (window == nullptr || appid == nullptr || *appid == '\0') {
 		return;
@@ -276,9 +273,6 @@ void MarkGamescopeWindow(SDL_Window* window) {
 		std::fprintf(stderr, "gamescope: window 0x%lx is app %ld\n", xid, value);
 	}
 	dlclose(x11);
-#else
-	(void)window;
-#endif
 }
 
 void MarkUserExit() {

@@ -1,8 +1,5 @@
 #include "common/common.h"
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_LINUX
-// #error "KYTY_PLATFORM != KYTY_PLATFORM_LINUX"
-#else
 
 #include "common/virtualMemory.h"
 
@@ -64,4 +61,3 @@ bool FlushInstructionCache(uint64_t /*address*/, uint64_t /*size*/) {
 
 } // namespace Common::VirtualMemory
 
-#endif

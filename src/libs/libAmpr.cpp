@@ -29,9 +29,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#if defined(__linux__)
 #include <pthread.h>
-#endif
 #include <unordered_map>
 #include <atomic>
 #include <cinttypes>
@@ -39,11 +37,9 @@
 #include <variant>
 #include <vector>
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
-#endif
 
 namespace Common {
 void ArchiveIoStats(uint64_t out[4]); // archive.cpp (build H)
@@ -2157,9 +2153,7 @@ private:
 	}
 
 	void Run(const std::stop_token& stop) {
-#if defined(__linux__)
 		pthread_setname_np(pthread_self(), m_engine == Engine::Apr ? "kyty-apr" : "kyty-amm");
-#endif
         // Only the APR engine's ordinary host-stack workers can use the direct archive route.
         const char* direct = std::getenv("KYTY_APR_HOST_ARCHIVE");
         if (m_engine == Engine::Apr && direct && direct[0]=='1') Common::SetArchiveHostWorker(true);
@@ -2382,7 +2376,6 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size, 
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 // The host files of APR reads, opened at their first read and kept open: a title's reads come by the thousand a second
 // from a few hundred files, and pread serves them from any thread. -1: an archive member or a file that did not open
 // (read the old way, which reports it).
@@ -2431,7 +2424,6 @@ static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uin
 		*bytes_read += static_cast<uint64_t>(n);
 	}
 }
-#endif
 
 static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
                                uint64_t destination, uint64_t size, uint64_t* bytes_read) {
@@ -2446,14 +2438,10 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	if (!AprShared::IsValidGuestRange(destination, size, true)) {
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 	if (const int fd = AprHostFd(file_id, host_path); fd >= 0) {
 		PreadToGuest(fd, file_offset, destination, size, bytes_read);
 		return OK;
 	}
-#else
-	(void)file_id;
-#endif
 
     const bool archive = Common::IsArchivePath(host_path);
     static const bool cache_on=[] {const char* p=std::getenv("KYTY_APR_ARCHIVE_CACHE");return p && p[0]=='1';}();
