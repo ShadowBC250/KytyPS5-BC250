@@ -34,6 +34,7 @@ case $PERFIL in
   E) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;  # 0.4 RECOMENDADO: saida 4K (UI proporcional) + render 1080p + TAA do jogo
   F) export KYTY_UPSCALER=game KYTY_FRAMEGEN=fsr3 KYTY_UPSCALER_PROFILE=$PROF KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;  # E + FSR 3.1 FG
   N) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off KYTY_RENDER_PRESET_PATCH=$HOME/.config/KytyPS5-BC250/PPSA38500-render-native1080.json ;;  # 0.4 experimental: so com KYTY_VIDEO_OUT_REAL_RESOLUTION=1; o GTA troca a UI para o layout 1080p (botoes grandes)
+  Q) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off ;;  # 0.4 teste: saida 4K + render da escala do PS5 (0,667 = 1440p), sem patch de render  (REPROVADO 29/11: 17,7% dos segundos com quadro >40 ms)
 esac
 # canal teste: variáveis extras de diagnóstico/experimento, uma por linha (NOME=valor), em ~/.config/KytyPS5-BC250/env-teste
 if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then
@@ -43,6 +44,17 @@ if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then
 fi
 { echo "KytyPS5 BC250 — GTA VI — perfil $PERFIL — $(date)"; echo "bin: $BIN ($(sha256sum "$BIN" | cut -c1-16))"; env | grep -E '^KYTY_' | sort; } >>"$LOG"
 cd "$DADOS/runtime" || exit 1
-exec "$BIN" --game "$JOGO" --present-mode Fifo --vblank-frequency 60 --gpu -1 --console-language 17 --user-name Kyty --user-id 1000 \
+# cheats/patches do jogo (menu > Patches do jogo), só no canal de teste; a escolha fica gravada no arquivo
+CHEATS=()
+if [ "$CANAL" = teste ]; then
+  CF=$HOME/.config/KytyPS5-BC250/PPSA38500-cheats.json
+  [ -f "$CF" ] || cp "$HOME/projetos/kytyps5-bc250/tools/bc250/patches/PPSA38500-cheats.json" "$CF" 2>/dev/null
+  if [ -f "$CF" ]; then
+    CHEATS=(--game-patch "$CF")
+    # destrave 60 FPS ligado: o emulador troca de imagem a cada vblank (o jogo pede a cada 2)
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if any(m.get("enabled") and "60 FPS" in m["name"] for m in d["mods"]) else 1)' "$CF" && export KYTY_FLIP_RATE=0
+  fi
+fi
+exec "$BIN" --game "$JOGO" "${CHEATS[@]}" --present-mode Fifo --vblank-frequency 60 --gpu -1 --console-language 17 --user-name Kyty --user-id 1000 \
   --controller-volume 50 --controller-vibration 100 --keyboard-player 0 --shader-log-direction Silent --printf-direction Silent \
   --trophy-duration 6 --fullscreen --native-rt --perf-overlay --hide-cursor --screen-width $W --screen-height $H >>"$LOG" 2>&1

@@ -47,7 +47,7 @@ bool ReadRealNext() {
 std::string RenderValue() {
 	const char* patch = std::getenv("KYTY_RENDER_PRESET_PATCH");
 	if (patch == nullptr || patch[0] == '\0') {
-		return "padrão do jogo";
+		return "do jogo (1440p)";
 	}
 	if (std::strstr(patch, "native1080") != nullptr) {
 		return "1080p nativo (patch)";
@@ -105,7 +105,7 @@ std::vector<Entry> Current() {
 	list.push_back(output);
 
 	const std::string render = RenderValue();
-	list.push_back({"Render", render, render == "padrão do jogo" ? Kind::Off : Kind::On});
+	list.push_back({"Render", render, render == "do jogo (1440p)" ? Kind::Info : Kind::On});
 
 	using namespace NativeUpscaler;
 	if (TitleSupported()) {
@@ -118,7 +118,12 @@ std::vector<Entry> Current() {
 	list.push_back({"Geração de quadros", fg == FrameGenMode::Off ? "desligada" : FrameGenName(fg),
 	                fg == FrameGenMode::Off ? Kind::Off : Kind::On});
 
-	list.push_back({"Trava de FPS", "30 (do jogo)", Kind::Info});
+	const char* flip = std::getenv("KYTY_FLIP_RATE");
+	if (flip != nullptr && flip[0] == '0') {
+		list.push_back({"Trava de FPS", "destravada (até 60)", Kind::On});
+	} else {
+		list.push_back({"Trava de FPS", "30 (do jogo)", Kind::Info});
+	}
 	return list;
 }
 

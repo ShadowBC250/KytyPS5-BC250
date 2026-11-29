@@ -303,7 +303,7 @@ void DrawGameMenu(vk::Extent2D extent) {
 	ImGui::SameLine();
 	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "GPU nativa (como no PS5)" : "Vulkan");
 	ImGui::Separator();
-	const float row_height = 44.0f * scale;
+	float       row_height = 44.0f * scale; // a lista de patches usa linhas menores
 	auto        row        = [&](int index, const char* label, const char* value) {
         const bool selected = state.selected == index;
         const ImVec2 start  = ImGui::GetCursorScreenPos();
@@ -413,8 +413,31 @@ void DrawGameMenu(vk::Extent2D extent) {
         const auto cheats = Loader::GamePatch::ListCheats();
         if (cheats.empty())
             ImGui::TextDisabled("%s", Loader::GamePatch::CheatStatus().c_str());
-        for (size_t index = 0; index < cheats.size(); ++index) {
-            const auto& c = cheats[index];
+        // Mais patches do que cabem na tela: só as linhas que cabem, a janela segue a seleção e uma barra à direita
+        // mostra a posição (rolagem trazida do fork MastaG, 69ca7b76).
+        const int   total   = static_cast<int>(cheats.size()) + 1; // os patches e Voltar
+        row_height          = 34.0f * scale;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 4.0f * scale});
+        ImGui::PushFont(nullptr, 19.0f * scale);
+        const float spacing = 4.0f * scale;
+        const float fixed   = 290.0f * scale;
+        const int   fit     = std::max(3, static_cast<int>((display.y * 0.92f - fixed) / (row_height + spacing)));
+        const int   shown   = std::min(total, fit);
+        static int  first   = 0;
+        if (state.selected < first) first = state.selected;
+        if (state.selected >= first + shown) first = state.selected - shown + 1;
+        first = std::clamp(first, 0, total - shown);
+        ImGui::PushFont(nullptr, 16.0f * scale);
+        if (first > 0)
+            ImGui::TextDisabled("^ mais %d acima", first);
+        ImGui::PopFont();
+        const float list_top = ImGui::GetCursorScreenPos().y;
+        for (int index = first; index < first + shown; ++index) {
+            if (index == total - 1) {
+                row(index, "Voltar", nullptr);
+                continue;
+            }
+            const auto& c = cheats[static_cast<size_t>(index)];
             // Applied is what is running; enabled is saved for the next launch.
             std::string value;
             if (c.applied != c.enabled) {
@@ -424,9 +447,25 @@ void DrawGameMenu(vk::Extent2D extent) {
             } else {
                 value = c.applied ? "LIGADO" : "DESLIGADO";
             }
-            row(static_cast<int>(index), c.name.c_str(), value.c_str());
+            row(index, c.name.c_str(), value.c_str());
         }
-        row(static_cast<int>(cheats.size()), "Voltar", nullptr);
+        const float list_bottom = ImGui::GetCursorScreenPos().y - spacing;
+        if (shown < total) {
+            const float x     = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - 12.0f * scale;
+            const float track = list_bottom - list_top;
+            const float thumb = std::max(track * static_cast<float>(shown) / static_cast<float>(total), 12.0f * scale);
+            const float y     = list_top + (track - thumb) * static_cast<float>(first) / static_cast<float>(total - shown);
+            auto*       draw  = ImGui::GetWindowDrawList();
+            draw->AddRectFilled({x - 2.0f * scale, list_top}, {x + 2.0f * scale, list_bottom}, IM_COL32(255, 255, 255, 30),
+                                2.0f * scale);
+            draw->AddRectFilled({x - 3.0f * scale, y}, {x + 3.0f * scale, y + thumb}, IM_COL32(170, 200, 255, 200), 3.0f * scale);
+        }
+        ImGui::PushFont(nullptr, 16.0f * scale);
+        if (first + shown < total)
+            ImGui::TextDisabled("v mais %d abaixo", total - first - shown);
+        ImGui::PopFont();
+        ImGui::PopFont();
+        ImGui::PopStyleVar();
         ImGui::Separator();
         ImGui::PushFont(nullptr, 16.0f * scale);
         const auto message = CheatMessage();
