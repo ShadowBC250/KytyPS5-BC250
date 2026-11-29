@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -747,12 +748,69 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 
 } // namespace
 
+namespace {
+// KytyPS5 BC250: KYTY_FRAMETIME_LOG=<file> writes one line per second (frames, mean, worst frame) and one line
+// per hitch with what the emulator was doing, so short drops (a scene change) show up even when the per-second
+// FPS still reads ~30. Runs under g_frame_mutex, from the flip path; the file is flushed once per second.
+struct FrameTimeLog {
+	std::FILE*        file    = nullptr;
+	bool              checked = false;
+	Clock::time_point start {};
+	Clock::time_point second {};
+	uint32_t          frames = 0;
+	double            sum_ms = 0.0;
+	float             max_ms = 0.0f;
+	size_t            next_hitch = 0;
+
+	void Flip(const FrameWindow& window, Clock::time_point now) {
+		if (!checked) {
+			checked = true;
+			if (const char* path = std::getenv("KYTY_FRAMETIME_LOG"); path != nullptr && path[0] != ' ') {
+				file = std::fopen(path, "w");
+				if (file != nullptr) {
+					std::fprintf(file, "# t_s,frames,mean_ms,worst_ms | HITCH t_s ms activity
+");
+				}
+			}
+			start  = now;
+			second = now;
+		}
+		if (file == nullptr || window.count == 0) {
+			return;
+		}
+		const float ms = window.intervals_ms[(window.next + FRAME_HISTORY - 1) % FRAME_HISTORY];
+		frames++;
+		sum_ms += ms;
+		max_ms = std::max(max_ms, ms);
+		const auto t = [&](Clock::time_point at) { return std::chrono::duration<double>(at - start).count(); };
+		while (next_hitch != window.next_hitch) {
+			const Hitch& hitch = window.hitches[next_hitch];
+			std::fprintf(file, "HITCH %.2f %.1f %s
+", t(hitch.time), hitch.ms, HitchActivity(hitch).c_str());
+			next_hitch = (next_hitch + 1) % HITCH_HISTORY;
+		}
+		if (now - second >= std::chrono::seconds(1)) {
+			std::fprintf(file, "%.0f,%u,%.2f,%.1f
+", t(now), frames, sum_ms / frames, max_ms);
+			std::fflush(file);
+			second = now;
+			frames = 0;
+			sum_ms = 0.0;
+			max_ms = 0.0f;
+		}
+	}
+};
+FrameTimeLog g_frame_time_log;
+} // namespace
+
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
 	if (!Common::DebugCounters::Enabled()) {
 		return;
 	}
 	std::scoped_lock lock(g_frame_mutex);
-	g_frames.Record(Clock::now(), ReadCounters());
+	const auto now = Clock::now();
+	g_frames.Record(now, ReadCounters());
+	g_frame_time_log.Flip(g_frames, now);
 	g_frames.guest_width  = guest_width;
 	g_frames.guest_height = guest_height;
 }
