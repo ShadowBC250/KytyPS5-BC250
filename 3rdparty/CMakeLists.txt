@@ -250,6 +250,3 @@ if (TARGET TracyClient)
 	endif()
 endif()
 
-if (CLANG AND MSVC)
-add_subdirectory(winpthread)
-endif()
