@@ -123,7 +123,8 @@ static std::vector<uint64_t>            g_unresolved_stub_thunk_pages;
 static uint64_t                         g_unresolved_stub_thunk_offset = 0;
 static constexpr uint64_t               UNRESOLVED_STUB_PAGE_SIZE      = 4096;
 
-static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id);
+static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id, uint64_t a2, uint64_t a3, uint64_t a4,
+                                                     uint64_t a5, uint64_t a1);
 
 static bool PatchGuestMemory64(uint64_t vaddr, uint64_t value) {
 	auto* ptr     = reinterpret_cast<uint64_t*>(vaddr);
@@ -133,7 +134,7 @@ static bool PatchGuestMemory64(uint64_t vaddr, uint64_t value) {
 }
 
 static uint64_t AllocateUnresolvedImportThunk(uint64_t record_id) {
-	constexpr uint64_t thunk_size = 34;
+	constexpr uint64_t thunk_size = 37;
 
 	if (g_unresolved_stub_thunk_pages.empty() ||
 	    g_unresolved_stub_thunk_offset + thunk_size > UNRESOLVED_STUB_PAGE_SIZE) {
@@ -151,6 +152,7 @@ static uint64_t AllocateUnresolvedImportThunk(uint64_t record_id) {
 
 	uint8_t bytes[thunk_size] = {
 	    0x48, 0x83, 0xec, 0x08,               // sub rsp, 8
+	    0x49, 0x89, 0xf9,                     // mov r9, rdi (the guest's first argument, for the trace)
 	    0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, // mov rdi, record_id
 	    0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, UnresolvedImportStub
 	    0xff, 0xd0,                           // call rax
@@ -159,8 +161,8 @@ static uint64_t AllocateUnresolvedImportThunk(uint64_t record_id) {
 	    0xc3,                                 // ret
 	};
 	const auto target = reinterpret_cast<uint64_t>(UnresolvedImportStub);
-	std::memcpy(bytes + 6, &record_id, sizeof(record_id));
-	std::memcpy(bytes + 16, &target, sizeof(target));
+	std::memcpy(bytes + 9, &record_id, sizeof(record_id));
+	std::memcpy(bytes + 19, &target, sizeof(target));
 	std::memcpy(code, bytes, sizeof(bytes));
 	Common::VirtualMemory::FlushInstructionCache(reinterpret_cast<uint64_t>(code), thunk_size);
 	return reinterpret_cast<uint64_t>(code);
@@ -196,7 +198,8 @@ uint64_t UnresolvedImportStubCalls() {
 	return t_unresolved_stub_calls;
 }
 
-static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id) {
+static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id, uint64_t a2, uint64_t a3, uint64_t a4,
+                                                     uint64_t a5, uint64_t a1) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::UnresolvedImportCalls);
 	t_unresolved_stub_calls++;
 	if (record_id >= g_stubbed_imports.size()) {
@@ -204,6 +207,20 @@ static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id) {
 		return 0;
 	}
 	auto& record = g_stubbed_imports[record_id];
+	static const bool trace = [] {
+		const char* v = std::getenv("KYTY_STUB_TRACE");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (trace) {
+		static std::atomic<uint32_t> counts[512];
+		const uint32_t n = record_id < 512 ? counts[record_id].fetch_add(1) : 0;
+		if (n < 12 || (n & (n - 1)) == 0) {
+			const auto* frame = static_cast<const uint64_t*>(__builtin_frame_address(0));
+			std::fprintf(stderr, "[kytybc] stub %s call#%u a1=%#llx a2=%#llx a3=%#llx a4=%#llx a5=%#llx ret=%#llx\n",
+			             record.name.c_str(), n, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3,
+			             (unsigned long long)a4, (unsigned long long)a5, (unsigned long long)frame[3]);
+		}
+	}
 	if (__atomic_exchange_n(&record.called, true, __ATOMIC_RELAXED)) {
 		return 0;
 	}
