@@ -54,6 +54,10 @@ include("${KYTY_SOURCE_DIR}/utils.cmake")
 include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
+option(KYTY_USE_STAGED_SAVE_DATA "Use upstream staged save transactions instead of Beta 11 snapshot semantics" OFF)
+if(KYTY_USE_STAGED_SAVE_DATA)
+	add_compile_definitions(KYTY_USE_STAGED_SAVE_DATA)
+endif()
 
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
@@ -571,8 +575,14 @@ add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 target_link_libraries(save_data_memory_tests common fmt::fmt)
 target_include_directories(save_data_memory_tests PRIVATE ${inc_headers})
 
+add_executable(save_data_staged_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp")
+target_compile_definitions(save_data_staged_tests PRIVATE KYTY_USE_STAGED_SAVE_DATA)
+target_link_libraries(save_data_staged_tests common fmt::fmt)
+target_include_directories(save_data_staged_tests PRIVATE ${inc_headers})
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	add_executable(save_data_transaction_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SaveDataTransactionTests.cpp")
+	target_compile_definitions(save_data_transaction_tests PRIVATE KYTY_FORCE_LEGACY_SAVE_DATA)
 	target_link_libraries(save_data_transaction_tests common fmt::fmt)
 	target_include_directories(save_data_transaction_tests PRIVATE ${inc_headers})
 endif()
@@ -771,6 +781,7 @@ if(BUILD_TESTING)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+	add_test(NAME save_data_staged COMMAND $<TARGET_FILE:save_data_staged_tests>)
 	if(TARGET save_data_transaction_tests)
 		add_test(NAME save_data_transactions COMMAND $<TARGET_FILE:save_data_transaction_tests>)
 	endif()
@@ -901,6 +912,7 @@ if(BUILD_TESTING)
 		controller_settings_tests
 		host_input_tests
 		save_data_memory_tests
+		save_data_staged_tests
 		png_enc_tests
 		jpeg_dec_tests
 		jpeg_enc_tests

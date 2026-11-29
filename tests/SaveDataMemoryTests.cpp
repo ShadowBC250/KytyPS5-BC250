@@ -751,6 +751,7 @@ void TestSearchSortKeys() {
 	CHECK(search(SaveDataSortKey::Blocks, SaveDataSortOrder::Ascent) == "alpha bravo charlie");
 }
 
+#if defined(KYTY_USE_STAGED_SAVE_DATA)
 int MountTxn(const char* text, uint32_t mode, int32_t resource, SaveDataMountResult* result) {
 	const auto            name = DirName(text);
 	struct SaveDataMount3 mount {};
@@ -886,6 +887,8 @@ void TestTransactionCommit() {
 	CHECK(ReadMounted(result, "SPACECHECK00.dat") == "second");
 	CHECK(SaveDataUmount2(0, &result.mount_point) == OK);
 }
+#endif
+
 
 void RunChild(const fs::path& executable, const char* mode) {
 #ifdef _WIN32
@@ -935,8 +938,10 @@ int main(int argc, char** argv) {
 	TestSaveAllocations();
 	TestClassicSaveParams();
 	TestSearchSortKeys();
+#if defined(KYTY_USE_STAGED_SAVE_DATA)
 	TestTransactionDiscardedWithoutCommit();
 	TestTransactionCommit();
+#endif
 	CHECK(SaveDataTerminate() == OK);
 	fs::current_path(previous);
 	fs::remove_all(temp);

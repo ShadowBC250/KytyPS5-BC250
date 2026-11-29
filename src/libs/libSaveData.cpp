@@ -1,3 +1,7 @@
+// Keep the verified Beta 11 snapshot semantics for titles that depend on them.
+#if !defined(KYTY_USE_STAGED_SAVE_DATA) || defined(KYTY_FORCE_LEGACY_SAVE_DATA)
+#include "libs/libSaveDataBeta11.inc"
+#else
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -1675,3 +1679,5 @@ LIB_DEFINE(InitSaveData_1) {
 }
 
 } // namespace Libs
+
+#endif // KYTY_USE_STAGED_SAVE_DATA
