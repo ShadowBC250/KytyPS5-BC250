@@ -104,7 +104,7 @@ void StepUpscaling(int item, int step) {
 		return;
 	}
 	auto s     = CurrentSettings();
-	const int n = static_cast<int>(UpscalerKind::Count); // Game FSR3 -> HLX FSR 4 -> HLX DLSS (Model E) -> ...
+	const int n = static_cast<int>(UpscalerKind::Count); // Game FSR3 <-> HLX FSR 4
 	s.upscaler  = static_cast<UpscalerKind>((static_cast<int>(s.upscaler) + (step < 0 ? n - 1 : 1)) % n);
 	ApplySettings(s);
 	g_revision.fetch_add(1, std::memory_order_acq_rel);

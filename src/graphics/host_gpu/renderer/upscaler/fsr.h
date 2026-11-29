@@ -1,7 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALER_FSR_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALER_FSR_H_
 
-#include "graphics/host_gpu/renderer/upscaler/dlss.h"
+#include "graphics/host_gpu/renderer/upscaler/pssrInputs.h"
 
 struct ffxCreateContextDescUpscale;
 struct ffxDispatchDescUpscale;
@@ -10,12 +10,12 @@ namespace Libs::Graphics::Fsr {
 
 struct Context;
 
-[[nodiscard]] bool Reads(const Pssr::Request& request, const Dlss::Inputs& inputs);
-[[nodiscard]] std::optional<Dlss::Creation> Choose(const Pssr::Request& request,
-                                                   const Dlss::Inputs&  inputs);
-void SetCreation(ffxCreateContextDescUpscale& desc, const Dlss::Creation& creation);
+[[nodiscard]] bool Reads(const Pssr::Request& request, const PssrIo::Inputs& inputs);
+[[nodiscard]] std::optional<PssrIo::Creation> Choose(const Pssr::Request& request,
+                                                   const PssrIo::Inputs&  inputs);
+void SetCreation(ffxCreateContextDescUpscale& desc, const PssrIo::Creation& creation);
 void SetDispatch(ffxDispatchDescUpscale& desc, const Pssr::Request& request,
-                 const Dlss::Inputs& inputs, bool reset, float frame_time);
+                 const PssrIo::Inputs& inputs, bool reset, float frame_time);
 
 // Call before the device.
 void Load();
@@ -25,9 +25,9 @@ void               Shutdown();
 [[nodiscard]] bool Enabled();
 
 // A null context or false means FSR can't take the request.
-[[nodiscard]] Context* CreateContext(const Dlss::Creation& creation);
+[[nodiscard]] Context* CreateContext(const PssrIo::Creation& creation);
 [[nodiscard]] bool Evaluate(vk::CommandBuffer command, Context* context,
-                            const Pssr::Request& request, const Dlss::Inputs& inputs, bool reset);
+                            const Pssr::Request& request, const PssrIo::Inputs& inputs, bool reset);
 void               ReleaseContext(Context* context);
 
 } // namespace Libs::Graphics::Fsr

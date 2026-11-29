@@ -44,7 +44,7 @@ RenderExecutor::~RenderExecutor() {
 }
 
 bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& request,
-                             Dlss::Inputs& inputs) {
+                             PssrIo::Inputs& inputs) {
 	const auto release = [&](std::unique_ptr<Upscaler::Feature>& feature) {
 		if (feature != nullptr) {
 			m_context.GetCommandScheduler().DeferOperation(
@@ -54,7 +54,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 	auto context =
 	    std::ranges::find(m_upscaler_contexts, request.context, &UpscalerContext::context);
 	bool reset = (request.flags & Pssr::kReset) != 0;
-	if (context == m_upscaler_contexts.end() || !Dlss::Takes(context->creation, request, inputs)) {
+	if (context == m_upscaler_contexts.end() || !PssrIo::Takes(context->creation, request, inputs)) {
 		// A render size the upscaler can't take scales linearly.
 		const auto creation = Upscaler::Choose(request, inputs);
 		if (!creation) {
@@ -145,18 +145,18 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	BindImage(output.image_id, true);
 	EXIT_IF(input.desc.info.data.address < output.desc.info.data.End() &&
 	        output.desc.info.data.address < input.desc.info.data.End());
-	// Depth, motion vectors and exposure for DLSS or FSR, which write the output unswizzled.
-	const std::array<const uint32_t*, 3>         dlss_words {request.depth, request.motion,
+	// Depth, motion vectors and exposure for FSR, which write the output unswizzled.
+	const std::array<const uint32_t*, 3>         upscaler_words {request.depth, request.motion,
 	                                                         request.exposure};
-	std::array<std::optional<TextureBinding>, 3> dlss_bindings;
-	if (Upscaler::Enabled() && Dlss::Accepts(request) && parameters.output_channels[0] == 0 &&
+	std::array<std::optional<TextureBinding>, 3> upscaler_bindings;
+	if (Upscaler::Enabled() && PssrIo::Accepts(request) && parameters.output_channels[0] == 0 &&
 	    parameters.output_channels[1] == 1 && parameters.output_channels[2] == 2) {
-		for (size_t i = 0; i < dlss_words.size(); ++i) {
+		for (size_t i = 0; i < upscaler_words.size(); ++i) {
 			ShaderTextureResource descriptor {};
-			std::copy_n(dlss_words[i], 8, descriptor.fields);
+			std::copy_n(upscaler_words[i], 8, descriptor.fields);
 			if (!descriptor.IsNull()) {
-				dlss_bindings[i] = resolve(dlss_words[i], false);
-				BindImage(dlss_bindings[i]->image_id, false);
+				upscaler_bindings[i] = resolve(upscaler_words[i], false);
+				BindImage(upscaler_bindings[i]->image_id, false);
 			}
 		}
 	}
@@ -169,9 +169,9 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		}
 		binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
 	};
-	for (size_t i = 0; i < dlss_words.size(); ++i) {
-		if (dlss_bindings[i]) {
-			acquire(*dlss_bindings[i], dlss_words[i], false);
+	for (size_t i = 0; i < upscaler_words.size(); ++i) {
+		if (upscaler_bindings[i]) {
+			acquire(*upscaler_bindings[i], upscaler_words[i], false);
 		}
 	}
 	acquire(input, request.input, false);
@@ -195,7 +195,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	               command);
 	destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
 	                    range(destination_view), command);
-	if (dlss_bindings[0]) {
+	if (upscaler_bindings[0]) {
 		// Whether a binding is a whole one-level, one-layer image, unswizzled in its channels.
 		const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
 			const auto&      image  = cache.GetImage(binding.image_id);
@@ -220,7 +220,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			// Upscalers take a depth image in its backing format and depth aspect.
 			const bool depth  = image.info.IsDepth();
 			const auto aspect = depth ? vk::ImageAspectFlagBits::eDepth : view.aspect;
-			return Dlss::Resource {
+			return PssrIo::Resource {
 			    .view       = static_cast<VkImageView>(binding.image_view),
 			    .image      = static_cast<VkImage>(image.backing.image),
 			    .range      = {static_cast<VkImageAspectFlags>(aspect), view.base_level, 1,
@@ -230,21 +230,21 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			    .height     = extent.height,
 			    .read_write = write};
 		};
-		for (const auto& binding: dlss_bindings) {
+		for (const auto& binding: upscaler_bindings) {
 			if (binding) {
 				cache.GetImage(binding->image_id)
 				    .Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
 					         range(binding->desc.view_info), command);
 			}
 		}
-		auto exposure = dlss_bindings[2] ? resource(*dlss_bindings[2], false) : Dlss::Resource {};
-		Dlss::Inputs inputs {resource(input, false), resource(*dlss_bindings[0], false),
-		                     resource(*dlss_bindings[1], false),
-		                     dlss_bindings[2] ? &exposure : nullptr, resource(output, true)};
+		auto exposure = upscaler_bindings[2] ? resource(*upscaler_bindings[2], false) : PssrIo::Resource {};
+		PssrIo::Inputs inputs {resource(input, false), resource(*upscaler_bindings[0], false),
+		                     resource(*upscaler_bindings[1], false),
+		                     upscaler_bindings[2] ? &exposure : nullptr, resource(output, true)};
 		const bool   readable =
 		    !Fsr::Enabled() || (Fsr::Reads(request, inputs) && raw(input, 3) &&
-		                        raw(*dlss_bindings[0], 1) && raw(*dlss_bindings[1], 2) &&
-		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
+		                        raw(*upscaler_bindings[0], 1) && raw(*upscaler_bindings[1], 2) &&
+		                        (!upscaler_bindings[2] || raw(*upscaler_bindings[2], 1)) && raw(output, 3));
 		if (readable && Upscale(command, request, inputs)) {
 			ResetBindings();
 			return;

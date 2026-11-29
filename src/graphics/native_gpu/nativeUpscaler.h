@@ -39,7 +39,7 @@ inline constexpr uint32_t kTouchedSh[] = {0x204u, 0x205u, 0x206u, 0x207u, 0x208u
                                           0x212u, 0x213u, 0x228u, 0x240u, 0x241u, 0x242u, 0x243u, 0x244u, 0x245u};
 
 // ---- User settings (in-game menu "Upscaling"), live and persisted per title in _Upscaling/<title>.json ----
-enum class UpscalerKind : int { Game = 0, Hlx = 1, HlxDlss = 2, Count }; // Hlx = HLX FSR 4, HlxDlss = HLX DLSS Model E
+enum class UpscalerKind : int { Game = 0, Hlx = 1, Count }; // Hlx = HLX FSR 4 (AMD); no NVIDIA path on the BC-250
 enum class Preset : int { Dynamic = 0, Dlaa, UltraQuality, Quality, Balanced, Performance, UltraPerformance, Custom, Count };
 // Render levels: 128x72 steps from 3840x2160. 0..15 are the title's own table (down to 1920x1080); 16..24 continue
 // the same steps below it (1792x1008 .. 768x432) through level 15's entry.

@@ -18,8 +18,8 @@
 
 namespace Libs::Graphics::Fsr {
 
-using Dlss::Creation;
-using Dlss::Inputs;
+using PssrIo::Creation;
+using PssrIo::Inputs;
 
 namespace {
 
@@ -45,7 +45,7 @@ bool Bind(Function& function, const char* name) {
 }
 
 // Images stay in GENERAL, FidelityFX's unordered access state.
-FfxApiResource Describe(const Dlss::Resource* resource) {
+FfxApiResource Describe(const PssrIo::Resource* resource) {
 	if (resource == nullptr) {
 		return {};
 	}
@@ -71,7 +71,7 @@ FfxApiResource Describe(const Dlss::Resource* resource) {
 
 // FidelityFX views images from their origin, in the formats it knows, sampled as floats.
 bool Reads(const Pssr::Request& request, const Inputs& inputs) {
-	const auto known = [](const Dlss::Resource* resource) {
+	const auto known = [](const PssrIo::Resource* resource) {
 		if (resource == nullptr) {
 			return true;
 		}
@@ -87,12 +87,12 @@ bool Reads(const Pssr::Request& request, const Inputs& inputs) {
 std::optional<Creation> Choose(const Pssr::Request& request, const Inputs& inputs) {
 	const Creation creation {.output_width  = inputs.output.width,
 	                         .output_height = inputs.output.height,
-	                         .flags         = request.flags & Dlss::FIXED_FLAGS,
+	                         .flags         = request.flags & PssrIo::FIXED_FLAGS,
 	                         .min_width     = 1,
 	                         .min_height    = 1,
 	                         .max_width     = std::min(inputs.color.width, inputs.output.width),
 	                         .max_height    = std::min(inputs.color.height, inputs.output.height)};
-	if (!Dlss::Takes(creation, request, inputs)) {
+	if (!PssrIo::Takes(creation, request, inputs)) {
 		return std::nullopt;
 	}
 	return creation;

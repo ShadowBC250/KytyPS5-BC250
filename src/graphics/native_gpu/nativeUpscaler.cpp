@@ -150,7 +150,7 @@ Mode GetMode() {
 		return env;
 	}
 	const int u = g_upscaler.load(std::memory_order_relaxed);
-	return u == static_cast<int>(UpscalerKind::Hlx) || u == static_cast<int>(UpscalerKind::HlxDlss) ? Mode::Hlx : Mode::Off;
+	return u == static_cast<int>(UpscalerKind::Hlx) ? Mode::Hlx : Mode::Off;
 }
 // Last seen per frame, for the menu's status line.
 std::atomic<uint32_t> g_last_render {0}, g_last_output {0}; // (w << 16) | h
@@ -347,7 +347,7 @@ struct WireFrame {
 	uint64_t id;
 	uint32_t rw, rh, ow, oh;
 	float    jitter[2], mv_scale[2], pre_exposure, frame_ms;
-	uint32_t backend, pad; // 0 HLX FSR 4 (FidelityFX), 1 HLX DLSS Model E (NGX)
+	uint32_t backend, pad; // 0 HLX FSR 4 (FidelityFX); the helper protocol keeps the field
 	// The title's camera and sharpening, as its FSR3 receives them. Description offsets verified in its provider
 	// adapter (re/provider-adapter.disasm 0x3a82..0x3ad1: public ffxDispatchDescUpscale +0x188/+0x18c/+0x19c..+0x1ab,
 	// FidelityFX API header layout, copied to the internal description at rbp-0x760 +0x708/+0x70c/+0x71c..+0x72b).
@@ -2174,7 +2174,7 @@ void Worker() {
 			f.frame_ms     = s->Field<float>(0x710);
 			f.pre_exposure = s->Field<float>(0x714);
 			f.reset        = s->Field<uint8_t>(0x718) | (g_hlx_reset.exchange(false) ? 1u : 0u);
-			f.backend      = g_upscaler.load() == static_cast<int>(UpscalerKind::HlxDlss) ? 1u : 0u;
+			f.backend      = 0u; // FSR 4 only
 			f.camera_near     = s->Field<float>(0x71c);
 			f.camera_far      = s->Field<float>(0x720);
 			f.fov_y           = s->Field<float>(0x724);
@@ -2188,8 +2188,7 @@ void Worker() {
 				sent = g_hlx >= 0 ? send(g_hlx, &f, sizeof(f), MSG_NOSIGNAL) : -1;
 			} while (sent < 0 && errno == EINTR);
 			bool ok = sent == sizeof(f);
-			// The first frame of a network (start, or a switch: the history reset) builds its pipelines and, for
-			// HLX DLSS, its NGX feature: seconds once. Every other frame keeps the 0.5 s limit.
+			// The first frame of a network (start, or a switch: the history reset) builds its pipelines: seconds once. Every other frame keeps the 0.5 s limit.
 			const bool first = static_cast<int>(f.backend) != g_hlx_backend.load();
 			if (first) {
 				timeval slow {15, 0};
@@ -2281,8 +2280,7 @@ namespace {
 // override), from the profile. Without one nothing is written and presets stay the game's dynamic resolution.
 
 // Automatic mode (KYTY_UPSCALER=auto, the launcher's default for a game whose profile has a supported route): the
-// game's own upscaler runs until the runtime self-check has passed (RuntimeVerified), then HLX FSR 4 (or
-// KYTY_UPSCALER_AUTO=hlx_dlss_e) and the requested frame generation start by themselves.
+// game's own upscaler runs until the runtime self-check has passed (RuntimeVerified), then HLX FSR 4 and the requested frame generation start by themselves.
 std::atomic<bool> g_auto {false};
 std::atomic<int>  g_auto_upscaler {static_cast<int>(UpscalerKind::Hlx)};
 std::atomic<int>  g_auto_framegen {0};
@@ -2297,12 +2295,10 @@ constexpr double  kFgAutoBelowFps = 50.0;
 // KYTY_NATIVE_UPSCALER_DRS_INDEX (experiment launcher) override. Nothing is written by Kyty.
 void LoadSettings() {
 	if (const char* u = std::getenv("KYTY_UPSCALER")) {
-		g_upscaler = std::strcmp(u, "hlx_fsr4") == 0 ? 1 : std::strcmp(u, "hlx_dlss_e") == 0 ? 2 : 0;
+		g_upscaler = std::strcmp(u, "hlx_fsr4") == 0 ? 1 : 0;
 		if (std::strcmp(u, "auto") == 0) {
 			g_auto = true;
-			const char* a = std::getenv("KYTY_UPSCALER_AUTO");
-			g_auto_upscaler = a != nullptr && std::strcmp(a, "hlx_dlss_e") == 0 ? static_cast<int>(UpscalerKind::HlxDlss)
-			                                                                    : static_cast<int>(UpscalerKind::Hlx);
+			g_auto_upscaler = static_cast<int>(UpscalerKind::Hlx);
 		}
 	}
 	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT")) { // 2160 (or native) | 1800 | 1440: HLX's output resolution
@@ -2410,7 +2406,7 @@ const char* PresetName(Preset p) {
 }
 const char* UpscalerName(UpscalerKind u) {
 	// (The title's own upscaler: its FSR3, or its TAA for a taa_paths_v1 profile.)
-	return u == UpscalerKind::Hlx ? "HLX FSR 4" : u == UpscalerKind::HlxDlss ? "HLX DLSS (Model E)" : Prof().taa ? "Game TAA" : "Game FSR3";
+	return u == UpscalerKind::Hlx ? "HLX FSR 4" : Prof().taa ? "Game TAA" : "Game FSR3";
 }
 namespace {
 // The output height presets are relative to: HLX's chosen output resolution, else the title's (4K) output.

@@ -199,12 +199,12 @@ private:
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
 	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
-	                                  Dlss::Inputs& inputs);
+	                                  PssrIo::Inputs& inputs);
 
 	// A null feature is one the upscaler refused or failed.
 	struct UpscalerContext {
 		uint64_t                           context;
-		Dlss::Creation                     creation;
+		PssrIo::Creation                     creation;
 		std::unique_ptr<Upscaler::Feature> feature;
 	};
 
