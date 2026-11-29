@@ -29,6 +29,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include <unordered_map>
 #include <atomic>
 #include <cinttypes>
@@ -2154,6 +2157,9 @@ private:
 	}
 
 	void Run(const std::stop_token& stop) {
+#if defined(__linux__)
+		pthread_setname_np(pthread_self(), m_engine == Engine::Apr ? "kyty-apr" : "kyty-amm");
+#endif
         // Only the APR engine's ordinary host-stack workers can use the direct archive route.
         const char* direct = std::getenv("KYTY_APR_HOST_ARCHIVE");
         if (m_engine == Engine::Apr && direct && direct[0]=='1') Common::SetArchiveHostWorker(true);
