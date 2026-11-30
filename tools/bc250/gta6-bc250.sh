@@ -43,6 +43,8 @@ if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then
   # escolhas feitas no menu do jogo (Imagem > Saída de vídeo), para o próximo início
   [ -f ~/.config/KytyPS5-BC250/opcoes-menu ] && while IFS= read -r l; do case $l in KYTY_*=*) export "$l";; esac; done < ~/.config/KytyPS5-BC250/opcoes-menu
 fi
+# O patch de render (perfis E/F/G) supoe saida 4K: a resolucao real (padrao desde 30/11) deixava o render em 540p e a UI pequena.
+case $PERFIL in E|F|G) export KYTY_VIDEO_OUT_REAL_RESOLUTION=0 ;; esac
 { echo "KytyPS5 BC250 — GTA VI — perfil $PERFIL — $(date)"; echo "bin: $BIN ($(sha256sum "$BIN" | cut -c1-16))"; env | grep -E '^KYTY_' | sort; } >>"$LOG"
 cd "$DADOS/runtime" || exit 1
 # cheats/patches do jogo (menu > Patches do jogo), só no canal de teste; a escolha fica gravada no arquivo
