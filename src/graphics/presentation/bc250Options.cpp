@@ -98,7 +98,11 @@ std::string RenderValue() {
 } // namespace
 
 bool RealResolutionNow() {
-	static const bool now = EnvOn("KYTY_VIDEO_OUT_REAL_RESOLUTION");
+	// Padrao ligado: so "=0" desliga (igual ao videoOut).
+	static const bool now = [] {
+		const char* v = std::getenv("KYTY_VIDEO_OUT_REAL_RESOLUTION");
+		return v == nullptr || v[0] != '0';
+	}();
 	return now;
 }
 
