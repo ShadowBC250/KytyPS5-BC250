@@ -107,7 +107,7 @@ Coloque uma por linha em `~/.config/KytyPS5-BC250/env-teste` (canal de teste) ou
 ## Compilar
 
 ```bash
-git clone https://github.com/nexolauncher-glitch/KytyPS5-BC250
+git clone https://github.com/ShadowBC250/KytyPS5-BC250
 cd KytyPS5-BC250
 cmake -S . -B _Build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DKYTY_BUILD_LAUNCHER=OFF
