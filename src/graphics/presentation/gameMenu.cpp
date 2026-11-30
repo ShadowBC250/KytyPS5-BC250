@@ -8,6 +8,9 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "imgui.h"
 
+#include <vector>
+#include <cmath>
+#include <cfloat>
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
@@ -280,220 +283,412 @@ uint64_t GameMenuRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire);
 }
 
+// ---- KytyPS5 BC250: desenho do menu, inspirado na interface do PS5 (cartões, destaque azul, chaves liga/desliga) ----
+namespace {
+
+ImFont* g_font_regular = nullptr;
+ImFont* g_font_bold    = nullptr;
+
+enum class Icon { None, Play, Chart, Image, Puzzle, Power, Back, Sparkle, Monitor, Frames, Expand, Dot };
+
+struct Card {
+	int         index = 0;
+	std::string label;
+	std::string desc;
+	std::string value;      // texto à direita
+	int         toggle = -1; // -1: sem chave; 0 desligada; 1 ligada
+	bool        pending = false; // vale ao reabrir o jogo
+	bool        stepper = false; // < valor >
+	bool        submenu = false; // abre outra página
+	bool        danger  = false;
+	bool        child   = false; // item que depende de outro (cheats com ">")
+	Icon        icon    = Icon::None;
+};
+
+ImFont* Regular() {
+	return g_font_regular != nullptr ? g_font_regular : ImGui::GetFont();
+}
+ImFont* Bold() {
+	return g_font_bold != nullptr ? g_font_bold : Regular();
+}
+ImVec2 Measure(ImFont* font, float size, const char* text, float wrap = 0.0f) {
+	return font->CalcTextSizeA(size, FLT_MAX, wrap, text);
+}
+
+void DrawIcon(ImDrawList* d, Icon icon, ImVec2 c, float r, ImU32 col, float s) {
+	const float t = 2.0f * s;
+	switch (icon) {
+		case Icon::Play:
+			d->AddTriangleFilled({c.x - r * 0.35f, c.y - r * 0.5f}, {c.x - r * 0.35f, c.y + r * 0.5f}, {c.x + r * 0.55f, c.y}, col);
+			break;
+		case Icon::Chart:
+			for (int i = 0; i < 3; ++i) {
+				const float h = r * (0.45f + 0.3f * static_cast<float>(i));
+				const float x = c.x - r * 0.55f + static_cast<float>(i) * r * 0.42f;
+				d->AddRectFilled({x, c.y + r * 0.55f - h}, {x + r * 0.28f, c.y + r * 0.55f}, col, 1.5f * s);
+			}
+			break;
+		case Icon::Image:
+			d->AddRect({c.x - r * 0.6f, c.y - r * 0.45f}, {c.x + r * 0.6f, c.y + r * 0.45f}, col, 3.0f * s, 0, t);
+			d->AddTriangleFilled({c.x - r * 0.45f, c.y + r * 0.35f}, {c.x - r * 0.1f, c.y - r * 0.1f}, {c.x + r * 0.2f, c.y + r * 0.35f}, col);
+			d->AddCircleFilled({c.x + r * 0.28f, c.y - r * 0.15f}, r * 0.12f, col);
+			break;
+		case Icon::Puzzle:
+			for (int i = 0; i < 4; ++i) {
+				const float x = c.x + ((i & 1) != 0 ? r * 0.08f : -r * 0.55f);
+				const float y = c.y + ((i & 2) != 0 ? r * 0.08f : -r * 0.55f);
+				d->AddRectFilled({x, y}, {x + r * 0.47f, y + r * 0.47f}, col, 2.5f * s);
+			}
+			break;
+		case Icon::Power:
+			d->PathArcTo(c, r * 0.5f, -1.05f, 4.19f, 24);
+			d->PathStroke(col, 0, t);
+			d->AddLine({c.x, c.y - r * 0.62f}, {c.x, c.y - r * 0.05f}, col, t);
+			break;
+		case Icon::Back:
+			d->AddLine({c.x + r * 0.2f, c.y - r * 0.4f}, {c.x - r * 0.2f, c.y}, col, t * 1.2f);
+			d->AddLine({c.x - r * 0.2f, c.y}, {c.x + r * 0.2f, c.y + r * 0.4f}, col, t * 1.2f);
+			break;
+		case Icon::Sparkle:
+			d->AddQuadFilled({c.x, c.y - r * 0.6f}, {c.x + r * 0.18f, c.y}, {c.x, c.y + r * 0.6f}, {c.x - r * 0.18f, c.y}, col);
+			d->AddQuadFilled({c.x - r * 0.6f, c.y}, {c.x, c.y - r * 0.18f}, {c.x + r * 0.6f, c.y}, {c.x, c.y + r * 0.18f}, col);
+			break;
+		case Icon::Monitor:
+			d->AddRect({c.x - r * 0.6f, c.y - r * 0.45f}, {c.x + r * 0.6f, c.y + r * 0.25f}, col, 2.5f * s, 0, t);
+			d->AddLine({c.x, c.y + r * 0.25f}, {c.x, c.y + r * 0.5f}, col, t);
+			d->AddLine({c.x - r * 0.3f, c.y + r * 0.52f}, {c.x + r * 0.3f, c.y + r * 0.52f}, col, t);
+			break;
+		case Icon::Frames:
+			d->AddRect({c.x - r * 0.6f, c.y - r * 0.35f}, {c.x + r * 0.15f, c.y + r * 0.4f}, col, 2.5f * s, 0, t);
+			d->AddRectFilled({c.x - r * 0.15f, c.y - r * 0.5f}, {c.x + r * 0.6f, c.y + r * 0.25f}, col, 2.5f * s);
+			break;
+		case Icon::Expand:
+			d->AddLine({c.x - r * 0.55f, c.y - r * 0.15f}, {c.x - r * 0.55f, c.y - r * 0.55f}, col, t);
+			d->AddLine({c.x - r * 0.55f, c.y - r * 0.55f}, {c.x - r * 0.15f, c.y - r * 0.55f}, col, t);
+			d->AddLine({c.x + r * 0.55f, c.y + r * 0.15f}, {c.x + r * 0.55f, c.y + r * 0.55f}, col, t);
+			d->AddLine({c.x + r * 0.55f, c.y + r * 0.55f}, {c.x + r * 0.15f, c.y + r * 0.55f}, col, t);
+			d->AddLine({c.x - r * 0.4f, c.y - r * 0.4f}, {c.x + r * 0.4f, c.y + r * 0.4f}, col, t);
+			break;
+		case Icon::Dot: d->AddCircleFilled(c, r * 0.18f, col); break;
+		case Icon::None: break;
+	}
+}
+
+// Chave liga/desliga no estilo dos ajustes do PS5.
+void DrawToggle(ImDrawList* d, ImVec2 right_center, bool on, bool pending, float s) {
+	const float w = 44.0f * s, h = 24.0f * s;
+	const ImVec2 a {right_center.x - w, right_center.y - h * 0.5f};
+	const ImVec2 b {right_center.x, right_center.y + h * 0.5f};
+	d->AddRectFilled(a, b, on ? IM_COL32(32, 190, 120, 255) : IM_COL32(255, 255, 255, 46), h * 0.5f);
+	if (pending) {
+		d->AddRect(a, b, IM_COL32(255, 184, 72, 255), h * 0.5f, 0, 2.0f * s);
+	}
+	const float knob = h * 0.5f - 3.0f * s;
+	d->AddCircleFilled({on ? b.x - h * 0.5f : a.x + h * 0.5f, right_center.y}, knob, IM_COL32(250, 250, 252, 255), 24);
+}
+
+void DrawButtonGlyph(ImDrawList* d, ImVec2 c, float r, int kind, float s) { // 0 cruz, 1 círculo
+	d->AddCircle(c, r, IM_COL32(255, 255, 255, 90), 24, 1.5f * s);
+	if (kind == 0) {
+		const ImU32 col = IM_COL32(130, 170, 255, 255);
+		d->AddLine({c.x - r * 0.45f, c.y - r * 0.45f}, {c.x + r * 0.45f, c.y + r * 0.45f}, col, 2.0f * s);
+		d->AddLine({c.x + r * 0.45f, c.y - r * 0.45f}, {c.x - r * 0.45f, c.y + r * 0.45f}, col, 2.0f * s);
+	} else {
+		d->AddCircle(c, r * 0.5f, IM_COL32(255, 110, 120, 255), 24, 2.0f * s);
+	}
+}
+
+ImU32 KindColor(Bc250Options::Kind kind) {
+	switch (kind) {
+		case Bc250Options::Kind::On: return IM_COL32(60, 210, 130, 255);
+		case Bc250Options::Kind::Pending: return IM_COL32(255, 184, 72, 255);
+		case Bc250Options::Kind::Off: return IM_COL32(150, 152, 165, 255);
+		default: return IM_COL32(120, 170, 255, 255);
+	}
+}
+
+} // namespace
+
+void LoadGameMenuFonts() {
+	const char* base = SDL_GetBasePath();
+	if (base == nullptr) {
+		return;
+	}
+	auto&      io  = ImGui::GetIO();
+	const auto dir = std::string(base) + "assets/fonts/";
+	ImFontConfig config;
+	config.Flags = ImFontFlags_NoLoadError;
+	g_font_regular = io.Fonts->AddFontFromFileTTF((dir + "NotoSans-Regular.ttf").c_str(), 0.0f, &config);
+	g_font_bold    = io.Fonts->AddFontFromFileTTF((dir + "NotoSans-Bold.ttf").c_str(), 0.0f, &config);
+}
+
 void DrawGameMenu(vk::Extent2D extent) {
 	const MenuState state = GetState();
 	if (state.page == Page::Closed) {
 		return;
 	}
+	using namespace NativeUpscaler;
 	const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
-	const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
-	ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display, IM_COL32(0, 0, 0, 170));
-	ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
-    constexpr const char* hint = "X / Enter: escolher    O / Esc: voltar    PS / F10: fechar";
-    ImGui::PushFont(nullptr, 17.0f * scale);
-    const float hint_width = ImGui::CalcTextSize(hint).x + 2.0f * 24.0f * scale;
-    ImGui::PopFont();
-    ImGui::SetNextWindowSize(
-        {std::max(std::min(std::max(460.0f * scale, hint_width), display.x - 32.0f), 1.0f), 0.0f},
-        ImGuiCond_Always);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {24.0f * scale, 22.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 12.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
-	ImGui::PushFont(nullptr, 22.0f * scale);
-	constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-	                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
-	                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
-	ImGui::Begin("##KytyGameMenu", nullptr, flags);
-	ImGui::TextUnformatted("KytyPS5 BC250");
-	ImGui::SameLine();
-	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "GPU nativa (como no PS5)" : "Vulkan");
-	ImGui::Separator();
-	float       row_height = 44.0f * scale; // a lista de patches usa linhas menores
-	auto        row        = [&](int index, const char* label, const char* value) {
-        const bool selected = state.selected == index;
-        const ImVec2 start  = ImGui::GetCursorScreenPos();
-        const float  width  = ImGui::GetContentRegionAvail().x;
-        if (selected) {
-            ImGui::GetWindowDrawList()->AddRectFilled(start, {start.x + width, start.y + row_height},
-                                                      IM_COL32(255, 255, 255, 40), 6.0f * scale);
-        }
-        const float text_y = start.y + (row_height - ImGui::GetTextLineHeight()) * 0.5f;
-        ImGui::GetWindowDrawList()->AddText({start.x + 12.0f * scale, text_y}, IM_COL32(240, 240, 245, 255), label);
-        if (value != nullptr) {
-            const float value_width = ImGui::CalcTextSize(value).x;
-            ImGui::GetWindowDrawList()->AddText({start.x + width - value_width - 12.0f * scale, text_y},
-                                                IM_COL32(170, 200, 255, 255), value);
-        }
-        ImGui::Dummy({width, row_height});
-	};
+	const float  s = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
+
+	// --- o conteúdo da página ---
+	std::vector<Card> cards;
+	std::string       title, note;
+	ImU32             note_color = IM_COL32(150, 155, 172, 255);
+	bool              show_status = false;
+	bool              compact     = false;
 	if (state.page == Page::Main) {
-		row(ItemResume, "Voltar ao jogo", nullptr);
-		row(ItemMonitoring, "Monitoramento (overlay)", MonitoringLabel(PerformanceOverlayMode()));
-		row(ItemUpscaling, "Imagem (FSR, geração de quadros, saída)", nullptr);
-        row(ItemCheats, "Patches do jogo", nullptr);
-		row(ItemExit, "Sair do jogo", nullptr);
-		ImGui::Separator();
-		ImGui::PushFont(nullptr, 16.0f * scale);
-		for (const auto& e: Bc250Options::Current()) {
-			const ImVec4 color = e.kind == Bc250Options::Kind::On      ? ImVec4(0.40f, 0.88f, 0.50f, 1.0f)
-			                     : e.kind == Bc250Options::Kind::Pending ? ImVec4(1.0f, 0.72f, 0.28f, 1.0f)
-			                     : e.kind == Bc250Options::Kind::Off     ? ImVec4(0.62f, 0.62f, 0.68f, 1.0f)
-			                                                             : ImVec4(0.67f, 0.78f, 1.0f, 1.0f);
-			ImGui::TextDisabled("%s:", e.label.c_str());
-			ImGui::SameLine();
-			ImGui::TextColored(color, "%s", e.value.c_str());
+		title = "Menu rápido";
+		int active = 0;
+		for (const auto& c: Loader::GamePatch::ListCheats()) {
+			active += c.enabled ? 1 : 0;
 		}
-		ImGui::PopFont();
-    } else if (state.page == Page::Upscaling) {
-        using namespace NativeUpscaler;
-        ImGui::TextUnformatted("Imagem");
-        const bool        real_next = Bc250Options::RealResolutionNext();
-        const std::string out = std::string("< ") + (real_next ? "TV" : "4K") +
-                                (real_next != Bc250Options::RealResolutionNow() ? " (ao reabrir)" : "") + " >";
-        if (!TitleSupported()) {
-            row(UpItemUpscaler, "Upscaler", "do jogo (TAA)");
-            row(UpItemFrameGen, "Geração de quadros", "indisponível");
-            row(UpItemSharpen, "Nitidez (CAS)", (std::string("< ") + Bc250Options::SharpnessName() + " >").c_str());
-            row(UpItemOutput, "Saída de vídeo", out.c_str());
-            row(UpItemBack, "Voltar", nullptr);
-            ImGui::Separator();
-            ImGui::PushFont(nullptr, 16.0f * scale);
-            ImGui::TextWrapped("4K: o jogo usa a interface 4K (proporcional) e a imagem é reduzida para a TV. "
-                               "Resolução da TV: mais leve, mas o GTA usa a interface de 1080p (botões maiores).");
-            ImGui::PopFont();
-        } else {
-            const auto s      = CurrentSettings();
-            const int  level  = s.preset == Preset::Custom ? s.level : PresetLevel(s.preset);
-            const auto size   = LevelSize(level);
-            const auto output = OutputSize();
-            const auto target = TargetSize();
-            char       ratio[160];
-            const std::string up = std::string("< ") + UpscalerName(s.upscaler) + " >";
-            row(UpItemUpscaler, "Upscaler", up.c_str());
-            const std::string fg = std::string("< ") + FrameGenName(FrameGen()) + " >";
-            row(UpItemFrameGen, "Geração de quadros", fg.c_str());
-            row(UpItemSharpen, "Nitidez (CAS)", (std::string("< ") + Bc250Options::SharpnessName() + " >").c_str());
-            row(UpItemOutput, "Saída de vídeo", out.c_str());
-            row(UpItemBack, "Voltar", nullptr);
-            ImGui::Separator();
-            ImGui::PushFont(nullptr, 16.0f * scale);
-            if (level >= 0 && size.first != 0 && target.first != 0 && target.first != output.first) {
-                std::snprintf(ratio, sizeof(ratio), "%s: %u x %u -> %u x %u (%.2fx), scaled to %u x %u", PresetName(s.preset), size.first,
-                              size.second, target.first, target.second, static_cast<double>(target.first) / size.first, output.first,
-                              output.second);
-            } else if (level >= 0 && size.first != 0) {
-                std::snprintf(ratio, sizeof(ratio), "%s: %u x %u -> %u x %u (%.2fx)", PresetName(s.preset), size.first, size.second,
-                              output.first, output.second, static_cast<double>(output.first) / size.first);
-            } else {
-                std::snprintf(ratio, sizeof(ratio), "%s: resolution chosen by the game -> %u x %u", PresetName(s.preset), output.first,
-                              output.second);
-            }
-            ImGui::TextUnformatted(ratio);
-            ImGui::TextWrapped("%s", Status().c_str());
-            if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
-                ImGui::TextWrapped("%s", fg_status.c_str());
-            } else if (FrameGen() == FrameGenMode::Fsr3) {
-                ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1); the game runs at half the refresh rate.");
-            } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
-                ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1) only for the refreshes the game misses; none at 60 FPS.");
-            }
-            if (level > 15) {
-                ImGui::TextWrapped("Below 1920 x 1080 (the game's lowest built-in level) is experimental.");
-            }
-            if (s.output_h != 0 && s.upscaler == UpscalerKind::Game) {
-                ImGui::TextWrapped("Output %dp applies to HLX; the game's FSR3 always outputs at the game's resolution.", s.output_h);
-            } else if (s.output_h != 0 && level < 0) {
-                ImGui::TextWrapped("Output %dp needs a fixed preset; with the game's dynamic resolution HLX outputs at the game's resolution.",
-                                   s.output_h);
-            }
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f)); // amber
-            ImGui::TextWrapped("Atenção: trocar o upscaler durante o jogo o reinicia e, com pouca memória (sobretudo com geração de quadros), "
-                               "pode travar a BC-250. O mais seguro é escolher antes de abrir o jogo.");
-            ImGui::PopStyleColor();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("Esquerda / Direita: troca a opção. Upscaler e geração de quadros valem no próximo quadro; a saída de vídeo no próximo início.");
-            ImGui::PopStyleColor();
-            ImGui::PopFont();
-        }
-    } else if (state.page == Page::Cheats) {
-        ImGui::TextUnformatted("Patches do jogo");
-        const auto cheats = Loader::GamePatch::ListCheats();
-        if (cheats.empty())
-            ImGui::TextDisabled("%s", Loader::GamePatch::CheatStatus().c_str());
-        // Mais patches do que cabem na tela: só as linhas que cabem, a janela segue a seleção e uma barra à direita
-        // mostra a posição (rolagem trazida do fork MastaG, 69ca7b76).
-        const int   total   = static_cast<int>(cheats.size()) + 1; // os patches e Voltar
-        row_height          = 34.0f * scale;
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 4.0f * scale});
-        ImGui::PushFont(nullptr, 19.0f * scale);
-        const float spacing = 4.0f * scale;
-        const float fixed   = 290.0f * scale;
-        const int   fit     = std::max(3, static_cast<int>((display.y * 0.92f - fixed) / (row_height + spacing)));
-        const int   shown   = std::min(total, fit);
-        static int  first   = 0;
-        if (state.selected < first) first = state.selected;
-        if (state.selected >= first + shown) first = state.selected - shown + 1;
-        first = std::clamp(first, 0, total - shown);
-        ImGui::PushFont(nullptr, 16.0f * scale);
-        if (first > 0)
-            ImGui::TextDisabled("^ mais %d acima", first);
-        ImGui::PopFont();
-        const float list_top = ImGui::GetCursorScreenPos().y;
-        for (int index = first; index < first + shown; ++index) {
-            if (index == total - 1) {
-                row(index, "Voltar", nullptr);
-                continue;
-            }
-            const auto& c = cheats[static_cast<size_t>(index)];
-            // Applied is what is running; enabled is saved for the next launch.
-            std::string value;
-            if (c.applied != c.enabled) {
-                value = c.enabled ? "LIGADO (próximo início)" : "DESLIGADO (próximo início)";
-            } else if (c.live) {
-                value = c.enabled ? "LIGADO" : "DESLIGADO";
-            } else {
-                value = c.applied ? "LIGADO" : "DESLIGADO";
-            }
-            row(index, c.name.c_str(), value.c_str());
-        }
-        const float list_bottom = ImGui::GetCursorScreenPos().y - spacing;
-        if (shown < total) {
-            const float x     = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - 12.0f * scale;
-            const float track = list_bottom - list_top;
-            const float thumb = std::max(track * static_cast<float>(shown) / static_cast<float>(total), 12.0f * scale);
-            const float y     = list_top + (track - thumb) * static_cast<float>(first) / static_cast<float>(total - shown);
-            auto*       draw  = ImGui::GetWindowDrawList();
-            draw->AddRectFilled({x - 2.0f * scale, list_top}, {x + 2.0f * scale, list_bottom}, IM_COL32(255, 255, 255, 30),
-                                2.0f * scale);
-            draw->AddRectFilled({x - 3.0f * scale, y}, {x + 3.0f * scale, y + thumb}, IM_COL32(170, 200, 255, 200), 3.0f * scale);
-        }
-        ImGui::PushFont(nullptr, 16.0f * scale);
-        if (first + shown < total)
-            ImGui::TextDisabled("v mais %d abaixo", total - first - shown);
-        ImGui::PopFont();
-        ImGui::PopFont();
-        ImGui::PopStyleVar();
-        ImGui::Separator();
-        ImGui::PushFont(nullptr, 16.0f * scale);
-        const auto message = CheatMessage();
-        if (!message.empty())
-            ImGui::TextWrapped("%s", message.c_str());
-        else
-            ImGui::TextWrapped("LIVE: safe one-byte patch only. Code hooks require game restart.");
-        ImGui::PopFont();
+		cards.push_back({ItemResume, "Voltar ao jogo", "Fecha este menu", "", -1, false, false, false, false, false, Icon::Play});
+		cards.push_back({ItemMonitoring, "Monitoramento", "FPS e uso do sistema na tela (F2)",
+		                 MonitoringLabel(PerformanceOverlayMode()), -1, false, true, false, false, false, Icon::Chart});
+		cards.push_back({ItemUpscaling, "Imagem", "Nitidez, saída de vídeo, upscaler e geração de quadros", "", -1, false,
+		                 false, true, false, false, Icon::Image});
+		cards.push_back({ItemCheats, "Patches do jogo", "Destrave de FPS e cheats",
+		                 active > 0 ? std::to_string(active) + (active == 1 ? " ligado" : " ligados") : "", -1, false, false, true,
+		                 false, false, Icon::Puzzle});
+		cards.push_back({ItemExit, "Sair do jogo", "Fecha o jogo e volta para a Steam", "", -1, false, false, false, true, false,
+		                 Icon::Power});
+		show_status = true;
+	} else if (state.page == Page::Upscaling) {
+		title                = "Imagem";
+		const bool real_now  = Bc250Options::RealResolutionNow();
+		const bool real_next = Bc250Options::RealResolutionNext();
+		const bool supported = TitleSupported();
+		cards.push_back({UpItemUpscaler, "Upscaler", "Quem amplia a imagem para a saída",
+		                 supported ? UpscalerName(CurrentSettings().upscaler) : "do jogo (TAA)", -1, false, supported, false,
+		                 false, false, Icon::Expand});
+		cards.push_back({UpItemFrameGen, "Geração de quadros", "Quadros intermediários (FSR 3)",
+		                 supported ? FrameGenName(FrameGen()) : "indisponível", -1, false, supported, false, false, false,
+		                 Icon::Frames});
+		cards.push_back({UpItemSharpen, "Nitidez", "Contraste adaptativo (CAS) na saída, vale na hora",
+		                 Bc250Options::SharpnessName(), -1, false, true, false, false, false, Icon::Sparkle});
+		cards.push_back({UpItemOutput, "Saída de vídeo", "4K mantém a interface do GTA proporcional",
+		                 real_next ? "TV (1080p)" : "4K", -1, real_next != real_now, true, false, false, false, Icon::Monitor});
+		cards.push_back({UpItemBack, "Voltar", "", "", -1, false, false, false, false, false, Icon::Back});
+		if (supported) {
+			note = Status();
+			if (const std::string fg_status = FrameGenStatus(); !fg_status.empty()) {
+				note += "\n" + fg_status;
+			}
+		} else {
+			note = "Esquerda / Direita troca a opção. A saída de vídeo vale ao reabrir o jogo; "
+			       "com TV (1080p) o GTA usa a interface de 1080p (botões maiores).";
+		}
+	} else if (state.page == Page::Cheats) {
+		title         = "Patches do jogo";
+		compact       = true;
+		const auto cheats = Loader::GamePatch::ListCheats();
+		for (size_t i = 0; i < cheats.size(); ++i) {
+			const auto& c = cheats[i];
+			Card        card;
+			card.index   = static_cast<int>(i);
+			card.child   = c.name.rfind("  > ", 0) == 0;
+			card.label   = card.child ? c.name.substr(4) : c.name;
+			card.toggle  = c.enabled ? 1 : 0;
+			card.pending = c.applied != c.enabled;
+			card.value   = card.pending ? "ao reabrir" : "";
+			card.icon    = card.child ? Icon::Dot : Icon::None;
+			cards.push_back(card);
+		}
+		cards.push_back({static_cast<int>(cheats.size()), "Voltar", "", "", -1, false, false, false, false, false, Icon::Back});
+		note = CheatMessage();
+		if (note.empty()) {
+			note = cheats.empty() ? Loader::GamePatch::CheatStatus()
+			                      : "Os patches de código valem ao reabrir o jogo; trocas de 1 byte valem na hora.";
+		}
 	} else {
-		ImGui::TextUnformatted("Sair do jogo?");
-		ImGui::TextDisabled("O progresso que o jogo não salvou será perdido.");
-		row(ConfirmExitGame, "Sair do jogo", nullptr);
-		row(ConfirmCancel, "Cancelar", nullptr);
+		title = "Sair do jogo?";
+		note  = "O progresso que o jogo não salvou será perdido.";
+		note_color = IM_COL32(255, 184, 72, 255);
+		cards.push_back({ConfirmExitGame, "Sair do jogo", "", "", -1, false, false, false, true, false, Icon::Power});
+		cards.push_back({ConfirmCancel, "Cancelar", "", "", -1, false, false, false, false, false, Icon::Back});
 	}
-	ImGui::Separator();
-	ImGui::PushFont(nullptr, 17.0f * scale);
-	ImGui::TextDisabled("%s", hint);
-	ImGui::PopFont();
+
+	// --- medidas ---
+	const float panel_w  = std::min(640.0f * s, display.x - 40.0f * s);
+	const float pad      = 26.0f * s;
+	const float card_h   = compact ? 44.0f * s : 56.0f * s;
+	const float gap      = compact ? 6.0f * s : 8.0f * s;
+	const float header_h = 74.0f * s;
+	const float footer_h = 50.0f * s;
+	const float inner_w  = panel_w - 2.0f * pad;
+	const float note_h   = note.empty() ? 0.0f : Measure(Regular(), 15.0f * s, note.c_str(), inner_w).y + 14.0f * s;
+	const auto  status   = show_status ? Bc250Options::Current() : std::vector<Bc250Options::Entry> {};
+	const float chip_h   = 26.0f * s;
+	const float status_h = status.empty() ? 0.0f : 34.0f * s + std::ceil(status.size() / 2.0f) * (chip_h + 6.0f * s);
+	const float max_h    = display.y * 0.92f;
+	const float fixed_h  = header_h + footer_h + note_h + status_h + 2.0f * pad;
+	const int   fit      = std::max(3, static_cast<int>((max_h - fixed_h) / (card_h + gap)));
+	const int   total    = static_cast<int>(cards.size());
+	const int   shown    = std::min(total, fit);
+	static int  first    = 0;
+	if (state.selected < first) first = state.selected;
+	if (state.selected >= first + shown) first = state.selected - shown + 1;
+	first = std::clamp(first, 0, std::max(0, total - shown));
+	const float list_h  = static_cast<float>(shown) * (card_h + gap) - gap;
+	const float panel_h = fixed_h + list_h;
+	const ImVec2 p0 {(display.x - panel_w) * 0.5f, (display.y - panel_h) * 0.5f};
+	const ImVec2 p1 {p0.x + panel_w, p0.y + panel_h};
+
+	// --- fundo ---
+	auto* bg = ImGui::GetBackgroundDrawList();
+	bg->AddRectFilledMultiColor({0, 0}, display, IM_COL32(4, 10, 30, 150), IM_COL32(4, 10, 30, 150), IM_COL32(0, 0, 0, 215),
+	                            IM_COL32(0, 0, 0, 215));
+	ImGui::SetNextWindowPos({0, 0}, ImGuiCond_Always);
+	ImGui::SetNextWindowSize(display, ImGuiCond_Always);
+	constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+	                                   ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+	ImGui::Begin("##KytyGameMenu", nullptr, flags);
+	auto* d = ImGui::GetWindowDrawList();
+
+	// painel com sombra
+	for (int i = 3; i >= 1; --i) {
+		const float g = static_cast<float>(i) * 6.0f * s;
+		d->AddRectFilled({p0.x - g, p0.y - g + 4.0f * s}, {p1.x + g, p1.y + g + 4.0f * s}, IM_COL32(0, 0, 0, 30), 22.0f * s + g);
+	}
+	d->AddRectFilled(p0, p1, IM_COL32(18, 21, 30, 242), 22.0f * s);
+	d->AddRect(p0, p1, IM_COL32(255, 255, 255, 24), 22.0f * s, 0, 1.0f * s);
+
+	// cabeçalho
+	float y = p0.y + pad;
+	d->AddCircleFilled({p0.x + pad + 5.0f * s, y + 9.0f * s}, 4.0f * s, IM_COL32(0, 112, 224, 255));
+	const std::string brand = std::string("KYTYPS5 BC250   ·   ") + (NativeGpu::PrimaryRendering() ? "GPU NATIVA" : "VULKAN");
+	d->AddText(Bold(), 13.0f * s, {p0.x + pad + 16.0f * s, y}, IM_COL32(150, 160, 185, 255), brand.c_str());
+	d->AddText(Bold(), 30.0f * s, {p0.x + pad, y + 22.0f * s}, IM_COL32(255, 255, 255, 255), title.c_str());
+	y = p0.y + pad + header_h;
+
+	// cartões
+	if (first > 0) {
+		const ImVec2 c {p0.x + panel_w * 0.5f, y - 10.0f * s};
+		d->AddTriangleFilled({c.x - 6.0f * s, c.y + 3.0f * s}, {c.x + 6.0f * s, c.y + 3.0f * s}, {c.x, c.y - 4.0f * s},
+		                     IM_COL32(255, 255, 255, 110));
+	}
+	const float list_top = y;
+	for (int k = first; k < first + shown; ++k) {
+		const Card&  c   = cards[static_cast<size_t>(k)];
+		const bool   sel = state.selected == c.index;
+		const ImVec2 a {p0.x + pad + (c.child ? 18.0f * s : 0.0f), y};
+		const ImVec2 b {p0.x + pad + inner_w, y + card_h};
+		const float  rr  = 12.0f * s;
+		if (sel) {
+			const ImU32 fill = c.danger ? IM_COL32(200, 50, 70, 240) : IM_COL32(0, 102, 214, 240);
+			d->AddRect({a.x - 3.0f * s, a.y - 3.0f * s}, {b.x + 3.0f * s, b.y + 3.0f * s}, IM_COL32(120, 180, 255, 70), rr + 3.0f * s,
+			           0, 4.0f * s);
+			d->AddRectFilled(a, b, fill, rr);
+			d->AddRect(a, b, IM_COL32(255, 255, 255, 220), rr, 0, 2.0f * s);
+		} else {
+			d->AddRectFilled(a, b, IM_COL32(255, 255, 255, 11), rr);
+		}
+		float tx = a.x + 16.0f * s;
+		if (c.icon != Icon::None) {
+			const float  ir = compact ? 13.0f * s : 17.0f * s;
+			const ImVec2 ic {a.x + 14.0f * s + ir, a.y + card_h * 0.5f};
+			if (c.icon != Icon::Dot) {
+				d->AddCircleFilled(ic, ir, sel ? IM_COL32(255, 255, 255, 40) : IM_COL32(255, 255, 255, 16), 32);
+			}
+			DrawIcon(d, c.icon, ic, ir * 0.9f, sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(190, 200, 220, 255), s);
+			tx = ic.x + ir + 14.0f * s;
+		}
+		const ImU32 text_col = sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(228, 231, 238, 255);
+		const float label_sz = compact ? 17.0f * s : 19.0f * s;
+		if (c.desc.empty() || compact) {
+			d->AddText(sel ? Bold() : Regular(), label_sz, {tx, a.y + (card_h - label_sz * 1.3f) * 0.5f}, text_col, c.label.c_str());
+		} else {
+			d->AddText(Bold(), label_sz, {tx, a.y + 7.0f * s}, text_col, c.label.c_str());
+			d->AddText(Regular(), 14.0f * s, {tx, a.y + 31.0f * s}, sel ? IM_COL32(220, 232, 255, 230) : IM_COL32(140, 146, 164, 255),
+			           c.desc.c_str());
+		}
+		// lado direito: chave, seta de submenu ou valor com setas
+		float       rx = b.x - 16.0f * s;
+		const float cy = a.y + card_h * 0.5f;
+		if (c.toggle >= 0) {
+			DrawToggle(d, {rx, cy}, c.toggle == 1, c.pending, s);
+			rx -= 56.0f * s;
+		}
+		if (c.submenu) {
+			d->AddLine({rx - 6.0f * s, cy - 7.0f * s}, {rx, cy}, text_col, 2.2f * s);
+			d->AddLine({rx, cy}, {rx - 6.0f * s, cy + 7.0f * s}, text_col, 2.2f * s);
+			rx -= 18.0f * s;
+		}
+		if (!c.value.empty()) {
+			const float  vs  = 16.0f * s;
+			const ImVec2 sz  = Measure(Regular(), vs, c.value.c_str());
+			const ImU32  col = c.pending ? IM_COL32(255, 184, 72, 255) : sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(150, 190, 255, 255);
+			if (c.stepper) {
+				const ImU32 arrow = sel ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 255, 255, 70);
+				d->AddTriangleFilled({rx, cy}, {rx - 7.0f * s, cy - 6.0f * s}, {rx - 7.0f * s, cy + 6.0f * s}, arrow);
+				rx -= 16.0f * s;
+				d->AddText(Regular(), vs, {rx - sz.x, cy - sz.y * 0.5f}, col, c.value.c_str());
+				rx -= sz.x + 9.0f * s;
+				d->AddTriangleFilled({rx - 7.0f * s, cy}, {rx, cy - 6.0f * s}, {rx, cy + 6.0f * s}, arrow);
+			} else {
+				d->AddText(Regular(), vs, {rx - sz.x, cy - sz.y * 0.5f}, col, c.value.c_str());
+			}
+		}
+		y += card_h + gap;
+	}
+	if (shown < total) { // barra de rolagem
+		const float x     = p1.x - 11.0f * s;
+		const float track = list_h;
+		const float thumb = std::max(track * static_cast<float>(shown) / static_cast<float>(total), 16.0f * s);
+		const float ty    = list_top + (track - thumb) * static_cast<float>(first) / static_cast<float>(total - shown);
+		d->AddRectFilled({x - 2.0f * s, list_top}, {x + 2.0f * s, list_top + track}, IM_COL32(255, 255, 255, 22), 2.0f * s);
+		d->AddRectFilled({x - 2.5f * s, ty}, {x + 2.5f * s, ty + thumb}, IM_COL32(120, 180, 255, 220), 2.5f * s);
+		if (first + shown < total) {
+			const ImVec2 c {p0.x + panel_w * 0.5f, y + 2.0f * s};
+			d->AddTriangleFilled({c.x - 6.0f * s, c.y - 3.0f * s}, {c.x + 6.0f * s, c.y - 3.0f * s}, {c.x, c.y + 4.0f * s},
+			                     IM_COL32(255, 255, 255, 110));
+		}
+	}
+	y = list_top + list_h + 10.0f * s;
+
+	// estado das opções (tela inicial), em chips
+	if (!status.empty()) {
+		d->AddText(Bold(), 13.0f * s, {p0.x + pad, y + 6.0f * s}, IM_COL32(150, 160, 185, 255), "ESTADO ATUAL");
+		y += 28.0f * s;
+		const float cw = (inner_w - 8.0f * s) * 0.5f;
+		for (size_t i = 0; i < status.size(); ++i) {
+			const auto&  e = status[i];
+			const ImVec2 a {p0.x + pad + (i % 2 == 0 ? 0.0f : cw + 8.0f * s), y + static_cast<float>(i / 2) * (chip_h + 6.0f * s)};
+			d->AddRectFilled(a, {a.x + cw, a.y + chip_h}, IM_COL32(255, 255, 255, 9), chip_h * 0.5f);
+			d->AddCircleFilled({a.x + 14.0f * s, a.y + chip_h * 0.5f}, 4.0f * s, KindColor(e.kind));
+			const float ts = 14.0f * s;
+			d->AddText(Regular(), ts, {a.x + 26.0f * s, a.y + (chip_h - ts * 1.3f) * 0.5f}, IM_COL32(150, 156, 175, 255),
+			           e.label.c_str());
+			const ImVec2 vs = Measure(Bold(), ts, e.value.c_str());
+			d->AddText(Bold(), ts, {a.x + cw - vs.x - 14.0f * s, a.y + (chip_h - ts * 1.3f) * 0.5f}, KindColor(e.kind), e.value.c_str());
+		}
+		y += status_h - 28.0f * s;
+	}
+
+	// nota
+	if (!note.empty()) {
+		d->AddText(Regular(), 15.0f * s, {p0.x + pad, y + 4.0f * s}, note_color, note.c_str(), nullptr, inner_w);
+	}
+
+	// rodapé com os botões do controle
+	const float fy = p1.y - pad - 18.0f * s;
+	d->AddLine({p0.x + pad, fy - 14.0f * s}, {p1.x - pad, fy - 14.0f * s}, IM_COL32(255, 255, 255, 18), 1.0f * s);
+	float       fx = p0.x + pad;
+	const float fs = 15.0f * s;
+	const auto  hint = [&](int glyph, const char* text) {
+        if (glyph >= 0) {
+            DrawButtonGlyph(d, {fx + 10.0f * s, fy + 9.0f * s}, 10.0f * s, glyph, s);
+            fx += 26.0f * s;
+        }
+        d->AddText(Regular(), fs, {fx, fy}, IM_COL32(190, 196, 212, 255), text);
+        fx += Measure(Regular(), fs, text).x + 24.0f * s;
+	};
+	hint(0, "Escolher");
+	hint(1, "Voltar");
+	hint(-1, "PS / F10  Fechar");
+
 	ImGui::End();
-	ImGui::PopFont();
-	ImGui::PopStyleVar(3);
 }
 
 } // namespace Libs::Graphics

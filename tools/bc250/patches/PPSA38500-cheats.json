@@ -14,7 +14,163 @@
  ],
  "mods": [
   {
-   "name": "Código mestre (ligue antes dos itens com >)",
+   "name": "Destrave 60 FPS (experimental: ~45 na BC)",
+   "description": "Removes the 30 FPS cap. Requires 120 Hz output. Do not combine with 40 FPS.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "41EC831",
+     "on": "9090909090909090",
+     "off": "C5FA110567EC9B06"
+    },
+    {
+     "offset": "3F73EF3",
+     "on": "9090909090909090",
+     "off": "C5FA1105A575C306"
+    },
+    {
+     "offset": "ABAB4A0",
+     "on": "3EC3AE39",
+     "off": "8988083D"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "40 FPS (só com TV de 120 Hz)",
+   "description": "Targets 40 FPS. Requires 120 Hz output. Do not combine with 60 FPS.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "3F73E51",
+     "on": "B82800000090",
+     "off": "8B831C0E0000"
+    },
+    {
+     "offset": "40D2BE1",
+     "on": "B8280000006690",
+     "off": "418B8604020000"
+    },
+    {
+     "offset": "41EC831",
+     "on": "9090909090909090",
+     "off": "C5FA110567EC9B06"
+    },
+    {
+     "offset": "3F73EF3",
+     "on": "9090909090909090",
+     "off": "C5FA1105A575C306"
+    },
+    {
+     "offset": "ABAB4A0",
+     "on": "3EC3AE39",
+     "off": "8988083D"
+    },
+    {
+     "offset": "3F73E57",
+     "on": "C605AA7C840A03",
+     "off": "C605AA7C840AFF"
+    },
+    {
+     "offset": "40D2BC8",
+     "on": "C605398F6E0A03",
+     "off": "C605398F6E0AFF"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "Sem vinheta",
+   "description": "Removes dark corners when driving fast or aiming.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "A724CD",
+     "on": "E93101000090",
+     "off": "0F8530010000"
+    },
+    {
+     "offset": "A722AF",
+     "on": "E9A400000090",
+     "off": "0F85A3000000"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "Sem desfoque de profundidade",
+   "description": "Disables depth of field blur.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "40252BB",
+     "on": "00",
+     "off": "02"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "Sem reflexo de lente",
+   "description": "Removes lens flares from the sun and lights.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "A727E9",
+     "on": "C5FA100577A34509E9F607000090909090909090909090",
+     "off": "C4C17A1086F4010000C5F057C9C5F82EC10F87EC070000"
+    },
+    {
+     "offset": "A72FF4",
+     "on": "94ADE917",
+     "off": "2C5E924B"
+    },
+    {
+     "offset": "A7300E",
+     "on": "94ADE917",
+     "off": "2C5E924B"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "Correção do clima",
+   "description": "Restores changing weather and seasonal weather patterns.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "8F69400",
+     "on": "488B15C1DC82048B0DCB32D80483F90B772AFFC183F90C720231C969C9AB000000C1E909440FB70594DC82044439C1730B48C1EA2048C1E2204809CA498917E9CCDF57F8",
+     "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+     "offset": "14E7406",
+     "on": "E9F51FA8070F1F440000",
+     "off": "488B15BBFC2A0C498917"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "Primeira pessoa (R3 + direcional direita)",
+   "description": "Switches between first and third person on foot using the button combo.",
+   "type": "checkbox",
+   "memory": [
+    {
+     "offset": "8F692E0",
+     "on": "8B839800000080BBD4000000010F845B5AC5FB48837D80000F845A4DC5FB80BBD0000000000F854D4DC5FB6683BBD6000000000F853F4DC5FB8B0D41A30F0581E10024000081F9002400000F85274DC5FB8B0D2DA30F0581E10024000081F9002400000F840F4DC5FB810D11A30F050024000085C00F84935BC5FB83F8020F85F44CC5FB48B9000000000200000048898B9800000031C0E9DC4CC5FB",
+     "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+     "offset": "4BBE045",
+     "on": "E996B23A049090909090909090909090909090",
+     "off": "80BBD4000000018B83980000000F84F60C0000"
+    }
+   ],
+   "enabled": false
+  },
+  {
+   "name": "Código mestre (libera os itens abaixo)",
    "description": "Enable first to use cheats marked with an arrow. Do not disable while playing.",
    "type": "checkbox",
    "memory": [
@@ -286,162 +442,6 @@
      "offset": "26A231E",
      "on": "E85D9B8C06",
      "off": "E89DF4FFFF"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "Destrave 60 FPS (sem trava de 30)",
-   "description": "Removes the 30 FPS cap. Requires 120 Hz output. Do not combine with 40 FPS.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "41EC831",
-     "on": "9090909090909090",
-     "off": "C5FA110567EC9B06"
-    },
-    {
-     "offset": "3F73EF3",
-     "on": "9090909090909090",
-     "off": "C5FA1105A575C306"
-    },
-    {
-     "offset": "ABAB4A0",
-     "on": "3EC3AE39",
-     "off": "8988083D"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "40 FPS (só com TV de 120 Hz)",
-   "description": "Targets 40 FPS. Requires 120 Hz output. Do not combine with 60 FPS.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "3F73E51",
-     "on": "B82800000090",
-     "off": "8B831C0E0000"
-    },
-    {
-     "offset": "40D2BE1",
-     "on": "B8280000006690",
-     "off": "418B8604020000"
-    },
-    {
-     "offset": "41EC831",
-     "on": "9090909090909090",
-     "off": "C5FA110567EC9B06"
-    },
-    {
-     "offset": "3F73EF3",
-     "on": "9090909090909090",
-     "off": "C5FA1105A575C306"
-    },
-    {
-     "offset": "ABAB4A0",
-     "on": "3EC3AE39",
-     "off": "8988083D"
-    },
-    {
-     "offset": "3F73E57",
-     "on": "C605AA7C840A03",
-     "off": "C605AA7C840AFF"
-    },
-    {
-     "offset": "40D2BC8",
-     "on": "C605398F6E0A03",
-     "off": "C605398F6E0AFF"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "Sem vinheta",
-   "description": "Removes dark corners when driving fast or aiming.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "A724CD",
-     "on": "E93101000090",
-     "off": "0F8530010000"
-    },
-    {
-     "offset": "A722AF",
-     "on": "E9A400000090",
-     "off": "0F85A3000000"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "Sem desfoque de profundidade",
-   "description": "Disables depth of field blur.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "40252BB",
-     "on": "00",
-     "off": "02"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "Sem reflexo de lente",
-   "description": "Removes lens flares from the sun and lights.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "A727E9",
-     "on": "C5FA100577A34509E9F607000090909090909090909090",
-     "off": "C4C17A1086F4010000C5F057C9C5F82EC10F87EC070000"
-    },
-    {
-     "offset": "A72FF4",
-     "on": "94ADE917",
-     "off": "2C5E924B"
-    },
-    {
-     "offset": "A7300E",
-     "on": "94ADE917",
-     "off": "2C5E924B"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "Correção do clima",
-   "description": "Restores changing weather and seasonal weather patterns.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "8F69400",
-     "on": "488B15C1DC82048B0DCB32D80483F90B772AFFC183F90C720231C969C9AB000000C1E909440FB70594DC82044439C1730B48C1EA2048C1E2204809CA498917E9CCDF57F8",
-     "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    },
-    {
-     "offset": "14E7406",
-     "on": "E9F51FA8070F1F440000",
-     "off": "488B15BBFC2A0C498917"
-    }
-   ],
-   "enabled": false
-  },
-  {
-   "name": "Primeira pessoa (R3 + direcional direita)",
-   "description": "Switches between first and third person on foot using the button combo.",
-   "type": "checkbox",
-   "memory": [
-    {
-     "offset": "8F692E0",
-     "on": "8B839800000080BBD4000000010F845B5AC5FB48837D80000F845A4DC5FB80BBD0000000000F854D4DC5FB6683BBD6000000000F853F4DC5FB8B0D41A30F0581E10024000081F9002400000F85274DC5FB8B0D2DA30F0581E10024000081F9002400000F840F4DC5FB810D11A30F050024000085C00F84935BC5FB83F8020F85F44CC5FB48B9000000000200000048898B9800000031C0E9DC4CC5FB",
-     "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    },
-    {
-     "offset": "4BBE045",
-     "on": "E996B23A049090909090909090909090909090",
-     "off": "80BBD4000000018B83980000000F84F60C0000"
     }
    ],
    "enabled": false

@@ -21,6 +21,8 @@ bool ProcessGameMenuInput(const SDL_Event& event);
 [[nodiscard]] uint64_t GameMenuRevision() noexcept;
 
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
+// Fontes do menu (Noto Sans de assets/fonts); chamar com o contexto ImGui do overlay, antes do primeiro quadro.
+void LoadGameMenuFonts();
 void DrawGameMenu(vk::Extent2D extent);
 
 } // namespace Libs::Graphics

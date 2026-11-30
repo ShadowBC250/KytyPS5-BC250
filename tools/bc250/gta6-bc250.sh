@@ -35,6 +35,7 @@ case $PERFIL in
   F) export KYTY_UPSCALER=game KYTY_FRAMEGEN=fsr3 KYTY_UPSCALER_PROFILE=$PROF KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;  # E + FSR 3.1 FG
   N) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off KYTY_RENDER_PRESET_PATCH=$HOME/.config/KytyPS5-BC250/PPSA38500-render-native1080.json ;;  # 0.4 experimental: so com KYTY_VIDEO_OUT_REAL_RESOLUTION=1; o GTA troca a UI para o layout 1080p (botoes grandes)
   Q) export KYTY_UPSCALER=game KYTY_FRAMEGEN=off ;;  # 0.4 teste: saida 4K + render da escala do PS5 (0,667 = 1440p), sem patch de render  (REPROVADO 29/11: 17,7% dos segundos com quadro >40 ms)
+  G) export KYTY_UPSCALER=game KYTY_FRAMEGEN=fsr3_dynamic KYTY_RENDER_PRESET_PATCH=$TP/PPSA38500-render-performance.json ;;  # 0.4 teste: E + FG dinamico (so gera o quadro que o jogo perde); usar com o destrave 60 FPS
 esac
 # canal teste: variáveis extras de diagnóstico/experimento, uma por linha (NOME=valor), em ~/.config/KytyPS5-BC250/env-teste
 if [ "$CANAL" = teste ] && [ -f ~/.config/KytyPS5-BC250/env-teste ]; then
