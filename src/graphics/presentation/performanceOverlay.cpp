@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <vector>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -512,7 +513,16 @@ void DrawOptions() {
 	if (!ImGui::BeginTable("##bc250_options", 2, TABLE_FLAGS)) {
 		return;
 	}
-	for (const auto& e: Bc250Options::Current()) {
+	// A lista consulta o upscaler (travas compartilhadas com o render); montar a cada quadro
+	// custava vblanks perdidos. Remonta no máximo 1 vez por segundo.
+	static std::vector<Bc250Options::Entry>        cached;
+	static std::chrono::steady_clock::time_point next {};
+	const auto                                   now = std::chrono::steady_clock::now();
+	if (cached.empty() || now >= next) {
+		cached = Bc250Options::Current();
+		next   = now + std::chrono::seconds(1);
+	}
+	for (const auto& e: cached) {
 		const ImU32 color = e.kind == Bc250Options::Kind::On      ? GOOD
 		                    : e.kind == Bc250Options::Kind::Pending ? IM_COL32(255, 184, 72, 255)
 		                    : e.kind == Bc250Options::Kind::Off     ? IM_COL32(158, 158, 172, 255)
@@ -966,8 +976,10 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		} else {
 			DrawCompact(shown);
 		}
-		ImGui::Separator();
-		DrawOptions();
+		if (std::getenv("KYTY_OVERLAY_OPTIONS") == nullptr || std::getenv("KYTY_OVERLAY_OPTIONS")[0] != '0') {
+			ImGui::Separator();
+			DrawOptions();
+		}
 		ImGui::TextDisabled(details ? "Shift+F2 compacto   F2 esconde" : "Shift+F2 detalhes   F2 esconde");
 	}
 	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
