@@ -37,13 +37,33 @@ void main() {
 layout(location = 0) in vec2 uv;
 layout(binding = 0) uniform sampler2D source;
 layout(push_constant) uniform AlphaControl {
-	uint flags; // bit 0: premultiplied, 1: HDR target, 2: PQ source, 3: linear source, 4: opaque
+	uint flags; // bit 0: premultiplied, 1: HDR target, 2: PQ source, 3: linear source, 4: opaque, 5: sharpen
+	uint sharpen; // 0..100 (KytyPS5 BC250: nitidez CAS na saída)
 };
+
+// Nitidez adaptativa ao contraste (no espírito do CAS da AMD), na cruz de vizinhos de um pixel de saída.
+// Cada amostra é bilinear: na redução 4K -> 1080 ela já é a média 2x2 do pixel de saída.
+vec3 Sharpen(vec3 c, float amount) {
+	vec2 dx = vec2(dFdx(uv).x, 0.0);
+	vec2 dy = vec2(0.0, dFdy(uv).y);
+	vec3 n = texture(source, uv - dy).rgb;
+	vec3 s = texture(source, uv + dy).rgb;
+	vec3 w = texture(source, uv - dx).rgb;
+	vec3 e = texture(source, uv + dx).rgb;
+	vec3 mn = min(c, min(min(n, s), min(w, e)));
+	vec3 mx = max(c, max(max(n, s), max(w, e)));
+	vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+	vec3 wgt = amp * (-1.0 / mix(8.0, 5.0, amount));
+	return clamp((c + (n + s + w + e) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
+}
 
 void main() {
 	const uint HDR_TARGET = 2u;
 	const uint PQ_SOURCE = 4u;
 	vec4 sampled = texture(source, uv);
+	if ((flags & 32u) != 0u && sharpen > 0u) {
+		sampled.rgb = Sharpen(sampled.rgb, float(sharpen) / 100.0);
+	}
 	if ((flags & 16u) != 0u) {
 		sampled.a = 1.0;
 	}

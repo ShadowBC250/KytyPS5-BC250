@@ -24,6 +24,11 @@ struct Entry {
 // Grava a escolha para o próximo início (~/.config/KytyPS5-BC250/opcoes-menu, lido pelo lançador).
 void SetRealResolutionNext(bool on);
 
+// Nitidez (CAS) na saída, 0..100; vale no próximo quadro. KYTY_SHARPEN no início, depois o menu.
+[[nodiscard]] int Sharpness();
+void               StepSharpness(int step); // desligada -> leve -> média -> forte
+[[nodiscard]] const char* SharpnessName();
+
 } // namespace Libs::Graphics::Bc250Options
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_BC250OPTIONS_H_

@@ -1,3 +1,4 @@
+#include "graphics/presentation/bc250Options.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -317,7 +318,7 @@ private:
 	void DestroyOverlayObjects();
 	void DestroySwapchainObjects();
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
-	               const vk::Rect2D& rect);
+	               const vk::Rect2D& rect, bool game = false);
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
@@ -770,7 +771,7 @@ static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& targ
 }
 
 void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
-                          const vk::Rect2D& rect) {
+                          const vk::Rect2D& rect, bool game) {
 	auto device = m_window.graphic_ctx.device;
 	if (m_overlay_pipeline == nullptr) {
 		vk::SamplerCreateInfo sampler {};
@@ -790,7 +791,7 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		RequireVulkanSuccess(
 		    device.createDescriptorSetLayout(&descriptors, nullptr, &m_overlay_descriptors),
 		    "create video-out overlay descriptor layout");
-		const vk::PushConstantRange alpha {vk::ShaderStageFlagBits::eFragment, 0, sizeof(uint32_t)};
+		const vk::PushConstantRange alpha {vk::ShaderStageFlagBits::eFragment, 0, 2 * sizeof(uint32_t)};
 		vk::PipelineLayoutCreateInfo layout {};
 		layout.setLayoutCount         = 1;
 		layout.pSetLayouts            = &m_overlay_descriptors;
@@ -873,10 +874,13 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	write.pImageInfo      = &image;
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_overlay_layout, 0, 1, &write);
 	// The main bus ignores alpha.
-	const uint32_t flags = (layer.premultiplied_alpha ? 1u : 0u) | (m_hdr_active ? 2u : 0u) |
-	                       frame.source_flags | (layer.bus == 0 ? 16u : 0u);
+	// KytyPS5 BC250: a imagem do jogo pode passar pela nitidez (CAS) na mesma passada.
+	const uint32_t sharpen  = game ? static_cast<uint32_t>(Libs::Graphics::Bc250Options::Sharpness()) : 0u;
+	const uint32_t flags[2] = {(layer.premultiplied_alpha ? 1u : 0u) | (m_hdr_active ? 2u : 0u) |
+	                               frame.source_flags | (layer.bus == 0 ? 16u : 0u) | (sharpen > 0 ? 32u : 0u),
+	                           sharpen};
 	command.pushConstants(m_overlay_layout, vk::ShaderStageFlagBits::eFragment, 0,
-	                      sizeof(flags), &flags);
+	                      sizeof(flags), flags);
 	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
 	vk::RenderingAttachmentInfo attachment {};
 	attachment.imageView   = m_image_views[m_image_index];
@@ -905,7 +909,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
 	auto       vk_command      = command.Handle();
 	const bool convert_source =
-	    source != nullptr && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active);
+	    source != nullptr && (VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active) ||
+	                          Libs::Graphics::Bc250Options::Sharpness() > 0);
 	const bool blit_source     = source != nullptr && !convert_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
 	const bool draw_attachment = convert_source || draw_overlay || draw_system_overlay;
@@ -1014,7 +1019,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			                           &to_present);
 		};
 		if (convert_source) {
-			DrawLayer(vk_command, {source, 0, false}, game_rect);
+			DrawLayer(vk_command, {source, 0, false}, game_rect, true);
 			if (draw_overlay || draw_system_overlay) {
 				attachment_barrier();
 			}

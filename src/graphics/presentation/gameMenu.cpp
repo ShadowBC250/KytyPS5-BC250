@@ -22,7 +22,7 @@ namespace {
 enum class Page : uint8_t { Closed, Main, Cheats, Upscaling, ConfirmExit };
 
 enum MainItem : int { ItemResume, ItemMonitoring, ItemUpscaling, ItemCheats, ItemExit, MainItemCount };
-enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemOutput, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
+enum UpscalingItem : int { UpItemUpscaler, UpItemFrameGen, UpItemSharpen, UpItemOutput, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
 struct MenuState {
@@ -94,6 +94,11 @@ void StepMonitoring(int step) {
 // the launcher, because the title sizes its frame for them.
 void StepUpscaling(int item, int step) {
 	using namespace NativeUpscaler;
+	if (item == UpItemSharpen) { // ao vivo: o próximo quadro já sai com a nova nitidez
+		Bc250Options::StepSharpness(step);
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return;
+	}
 	if (item == UpItemOutput) { // vale no próximo início: o jogo escolhe a interface pela saída que vê ao abrir
 		Bc250Options::SetRealResolutionNext(!Bc250Options::RealResolutionNext());
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -348,6 +353,7 @@ void DrawGameMenu(vk::Extent2D extent) {
         if (!TitleSupported()) {
             row(UpItemUpscaler, "Upscaler", "do jogo (TAA)");
             row(UpItemFrameGen, "Geração de quadros", "indisponível");
+            row(UpItemSharpen, "Nitidez (CAS)", (std::string("< ") + Bc250Options::SharpnessName() + " >").c_str());
             row(UpItemOutput, "Saída de vídeo", out.c_str());
             row(UpItemBack, "Voltar", nullptr);
             ImGui::Separator();
@@ -366,6 +372,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             row(UpItemUpscaler, "Upscaler", up.c_str());
             const std::string fg = std::string("< ") + FrameGenName(FrameGen()) + " >";
             row(UpItemFrameGen, "Geração de quadros", fg.c_str());
+            row(UpItemSharpen, "Nitidez (CAS)", (std::string("< ") + Bc250Options::SharpnessName() + " >").c_str());
             row(UpItemOutput, "Saída de vídeo", out.c_str());
             row(UpItemBack, "Voltar", nullptr);
             ImGui::Separator();
